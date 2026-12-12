@@ -180,7 +180,8 @@ public final class ShizukuBridge {
             try {
                 service.attachApplicationV11(APP_CALLBACK, ctx.getPackageName());
             } catch (Throwable t11) {
-                lastError = "attach 失败: " + t11.getMessage();
+                DiagLog.log("Bridge", "attach failed: " + t11);
+                lastError = "无法连接 Shizuku，请打开 Shizuku 重新启动";
             }
         }
 
@@ -188,13 +189,15 @@ public final class ShizukuBridge {
             serverVersion = service.getVersion();
             serverUid = service.getUid();
         } catch (Throwable t) {
-            if (lastError.isEmpty()) lastError = "读取 Shizuku 版本失败: " + t.getMessage();
+            DiagLog.log("Bridge", "getVersion failed: " + t);
+            if (lastError.isEmpty()) lastError = "无法读取 Shizuku 状态，请打开 Shizuku 重新启动";
         }
 
         try {
             permissionGranted = service.checkSelfPermission();
         } catch (Throwable t) {
-            if (lastError.isEmpty()) lastError = "检查 Shizuku 权限失败: " + t.getMessage();
+            DiagLog.log("Bridge", "checkSelfPermission failed: " + t);
+            if (lastError.isEmpty()) lastError = "无法确认 Shizuku 授权状态，请打开 Shizuku 检查";
         }
 
         notifyListeners();
@@ -245,7 +248,8 @@ public final class ShizukuBridge {
                 }
             }
         } catch (Throwable t) {
-            lastError = String.valueOf(t.getMessage());
+            DiagLog.log("Bridge", "requestBinderFromManager failed: " + t);
+            lastError = "未连接到 Shizuku，请先打开 Shizuku 点击「启动」";
         }
         notifyListeners();
         return false;
@@ -271,7 +275,8 @@ public final class ShizukuBridge {
             lastError = "";
             return "requested";
         } catch (Throwable t) {
-            lastError = "授权请求失败: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+            DiagLog.log("Bridge", "requestPermission failed: " + t);
+            lastError = "未能弹出授权框，请打开 Shizuku 在「已授权应用」中允许本应用";
             notifyListeners();
             return lastError;
         }
@@ -445,11 +450,11 @@ public final class ShizukuBridge {
 
     public static void launchOnRearDisplay(Context ctx, String url, int displayId, LaunchCallback cb) {
         if (displayId != 1) {
-            postCallback(cb, false, "未检测到妙享背屏");
+            postCallback(cb, false, "未检测到小米妙享背屏，请确认系统设置中已开启背屏");
             return;
         }
         if (projectionInFlight) {
-            postCallback(cb, false, "正在投射到背屏，请稍候");
+            postCallback(cb, false, "正在开启背屏桌宠，请稍候");
             return;
         }
         Context app = ctx.getApplicationContext();
@@ -458,7 +463,7 @@ public final class ShizukuBridge {
             try {
                 if (!isBinderAlive()) requestBinderFromManager(app);
                 if (!isPermissionGranted()) {
-                    postCallback(cb, false, "请先启动并授权 Shizuku，再点击「一键投到妙享背屏」");
+                    postCallback(cb, false, "请先启动并授权 Shizuku，再点击「开启背屏桌宠」");
                     return;
                 }
                 captureOfficialRearRotation(app, displayId);
@@ -466,11 +471,11 @@ public final class ShizukuBridge {
                 DiagLog.log("Helper", "投屏 exit=" + result.exitCode + " " + result.output);
                 if (confirmedOnRear(result.output)) {
                     RearGuardService.notifyFreshProjection();
-                    postCallback(cb, true, "已投送到妙享背屏，翻到背面查看");
+                    postCallback(cb, true, "背屏桌宠已开启，把手机翻到背面看看吧");
                 } else if (result.output.contains("OK:yield:")) {
                     postCallback(cb, false, "相机或通话正在使用屏幕，结束后再试");
                 } else {
-                    postCallback(cb, false, "系统未能在背屏打开桌宠，请确认妙享背屏已启用后重试");
+                    postCallback(cb, false, "未能在背屏打开桌宠，请确认妙享背屏已开启后重试");
                 }
             } finally {
                 projectionInFlight = false;
@@ -521,7 +526,7 @@ public final class ShizukuBridge {
             }
             if (!isBinderAlive() || !isPermissionGranted()) {
                 DiagLog.log("Diag", "Shizuku 未授权或未连接");
-                postCallback(cb, false, "Shizuku 未授权或未连接");
+                postCallback(cb, false, "请先启动并授权 Shizuku 后再采集状态");
                 return;
             }
             String apkPath = app.getApplicationInfo().sourceDir;
@@ -534,7 +539,7 @@ public final class ShizukuBridge {
             };
             ShellResult res = runShellSync(cmd);
             DiagLog.log("Diag", "exit=" + res.exitCode + "\n" + res.output);
-            postCallback(cb, res.ok, res.ok ? "已采集系统屏幕与任务诊断日志" : "采集失败: " + res.output);
+            postCallback(cb, res.ok, res.ok ? "已采集屏幕状态，可点击「复制诊断信息」发送反馈" : "未能采集状态，请确认 Shizuku 正在运行后重试");
         });
     }
 
@@ -691,7 +696,7 @@ public final class ShizukuBridge {
                 RearPetActivity.finishRearInstanceIfRunning();
                 if (cb != null) {
                     boolean ok = taskRemoved || hasLocalInstance;
-                    cb.onComplete(ok, ok ? "已关闭背屏桌宠" : "无法确认背屏已关闭，请检查背屏或重新激活 Shizuku");
+                    cb.onComplete(ok, ok ? "已停止背屏桌宠" : "已尝试停止，若背屏仍亮着请确认 Shizuku 正在运行");
                 }
             });
         });

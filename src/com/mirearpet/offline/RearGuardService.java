@@ -263,6 +263,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             isRunning = true;
             startForeground(NOTIF_ID, buildNotification());
             handler.postDelayed(watchdog, WATCHDOG_MS);
+            MainActivity.notifyRuntimeStateChanged();
         }
         configureEcoSensor();
         if (ACTION_REPIN_NOW.equals(action)) {
@@ -510,7 +511,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
 
     private Notification buildNotification() {
         NotificationManager manager = getSystemService(NotificationManager.class);
-        NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "背屏桌宠守护", NotificationManager.IMPORTANCE_LOW);
+        NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "背屏桌宠常驻", NotificationManager.IMPORTANCE_LOW);
         manager.createNotificationChannel(channel);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent open = PendingIntent.getActivity(this, 11, new Intent(this, MainActivity.class), flags);
@@ -521,38 +522,39 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         Intent shizuku = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
         PendingIntent activate = shizuku == null ? open : PendingIntent.getActivity(this, 14, shizuku, flags);
 
-        String title = "背屏桌宠守护中";
-        String subtitle = ecoEnabled ? "贴桌时自动黑屏省电" : "息屏与切走后自动恢复";
+        String title = "背屏桌宠运行中";
+        String subtitle = ecoEnabled ? "自动保持背屏常驻 · 贴桌自动黑屏省电" : "锁屏或切走后自动保持背屏常驻";
         PendingIntent click = open;
         String action = "立即拉回背屏";
         PendingIntent primary = restore;
         switch (status) {
             case WAITING:
-                title = "正在检查背屏桌宠";
+                title = "正在准备背屏桌宠";
+                subtitle = "正在确认背屏显示状态…";
                 break;
             case PAUSED:
                 title = "背屏桌宠已暂停";
                 if (wrongDisplay || lostTask || !RearPetActivity.hasRearInstance()) {
-                    subtitle = "打开桌宠，点「一键投到妙享背屏」";
+                    subtitle = "打开应用，点「开启背屏桌宠」即可恢复";
                     click = open;
                     primary = open;
                     action = "打开桌宠";
                 } else {
-                    subtitle = "点此一键恢复";
+                    subtitle = "被其他画面临时打断，点此立即拉回背屏";
                     click = restore;
                 }
                 break;
             case DISCONNECTED:
-                title = "Shizuku 已断开";
-                subtitle = "点此重新激活";
+                title = "Shizuku 未在运行";
+                subtitle = "点此打开 Shizuku 并点击「启动」";
                 action = "打开 Shizuku";
                 primary = activate;
                 click = activate;
                 break;
             case UNAUTHORIZED:
-                title = "Shizuku 等待授权";
-                subtitle = "打开桌宠并授权 Shizuku";
-                action = "打开桌宠";
+                title = "等待 Shizuku 授权";
+                subtitle = "点此打开桌宠完成一键授权";
+                action = "去授权";
                 primary = open;
                 break;
             default:
@@ -561,13 +563,14 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         return new Notification.Builder(this, CHANNEL_ID).setContentTitle(title).setContentText(subtitle)
                 .setSmallIcon(R.drawable.ic_launcher).setOngoing(true).setContentIntent(click)
                 .addAction(new Notification.Action.Builder(null, action, primary).build())
-                .addAction(new Notification.Action.Builder(null, "停止守护", stop).build()).build();
+                .addAction(new Notification.Action.Builder(null, "关闭常驻", stop).build()).build();
     }
 
     @Override
     public void onDestroy() {
         isRunning = false;
         activeInstance = null;
+        MainActivity.notifyRuntimeStateChanged();
         ShizukuBridge.removeListener(this);
         ShizukuBridge.stopRearKeepAlive();
         handler.removeCallbacksAndMessages(null);
