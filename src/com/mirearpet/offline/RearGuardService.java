@@ -31,6 +31,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     public static final String ACTION_STOP = "com.mirearpet.offline.GUARD_STOP";
     public static final String ACTION_REPIN_NOW = "com.mirearpet.offline.GUARD_REPIN_NOW";
     public static final String ACTION_UPDATE_CONFIG = "com.mirearpet.offline.GUARD_UPDATE_CONFIG";
+    public static final String EXTRA_USER_DISABLE_PREF = "user_disable_auto_keep";
     public static volatile boolean isRunning;
     private static volatile RearGuardService activeInstance;
 
@@ -79,6 +80,21 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     public static boolean managesEcoSensor() {
         RearGuardService guard = activeInstance;
         return guard != null && guard.sensorRegistered;
+    }
+
+    public static boolean isPausedOrTaskMissing() {
+        RearGuardService guard = activeInstance;
+        if (guard == null || !isRunning) return false;
+        return guard.status == Status.PAUSED
+                || guard.wrongDisplay
+                || guard.lostTask
+                || (guard.status != Status.WAITING && !RearPetActivity.hasRearInstance());
+    }
+
+    public static boolean isShizukuIssue() {
+        RearGuardService guard = activeInstance;
+        if (guard == null || !isRunning) return false;
+        return guard.status == Status.DISCONNECTED || guard.status == Status.UNAUTHORIZED;
     }
 
     public static void notifyRearPetLostTop() {
@@ -253,6 +269,12 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? ACTION_START : intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            if (intent == null || intent.getBooleanExtra(EXTRA_USER_DISABLE_PREF, true)) {
+                getSharedPreferences(RearPetActivity.PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(MainActivity.PREF_AUTO_KEEP_REAR, false)
+                        .apply();
+            }
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -502,6 +524,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         if (status == value) return;
         status = value;
         updateNotification();
+        MainActivity.notifyRuntimeStateChanged();
     }
 
     private void updateNotification() {
@@ -518,7 +541,9 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         PendingIntent restore = PendingIntent.getService(this, 12,
                 new Intent(this, RearGuardService.class).setAction(ACTION_REPIN_NOW), flags);
         PendingIntent stop = PendingIntent.getService(this, 13,
-                new Intent(this, RearGuardService.class).setAction(ACTION_STOP), flags);
+                new Intent(this, RearGuardService.class)
+                        .setAction(ACTION_STOP)
+                        .putExtra(EXTRA_USER_DISABLE_PREF, true), flags);
         Intent shizuku = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
         PendingIntent activate = shizuku == null ? open : PendingIntent.getActivity(this, 14, shizuku, flags);
 
@@ -535,10 +560,10 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             case PAUSED:
                 title = "背屏桌宠已暂停";
                 if (wrongDisplay || lostTask || !RearPetActivity.hasRearInstance()) {
-                    subtitle = "打开应用，点「开启背屏桌宠」即可恢复";
+                    subtitle = "打开应用，点「一键恢复背屏」即可重新显示";
                     click = open;
                     primary = open;
-                    action = "打开桌宠";
+                    action = "去恢复";
                 } else {
                     subtitle = "被其他画面临时打断，点此立即拉回背屏";
                     click = restore;

@@ -450,6 +450,7 @@ public class RearPetActivity extends Activity {
             hasEverBeenOnRearDisplay = true;
             ensureRearLandscapeOrientation(dId);
             updateEcoSensorRegistration();
+            MainActivity.notifyRuntimeStateChanged();
         }
         if (webView != null && webViewCreatedDisplayId == dId) {
             return;
@@ -715,6 +716,7 @@ public class RearPetActivity extends Activity {
             activeDisplayId = -1;
             rearInstanceRef = new WeakReference<>(null);
             RearGuardService.notifyRearPetLostTop();
+            MainActivity.onRearInstanceDestroyed();
         } else if (frontInstanceRef.get() == this) {
             frontInstanceRef = new WeakReference<>(null);
         }

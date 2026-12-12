@@ -42,7 +42,7 @@ import java.lang.ref.WeakReference;
  */
 public class MainActivity extends Activity implements ShizukuBridge.Listener, DiagLog.Listener {
     private static final int REQ_NOTIF_PERM = 100;
-    private static final String PREF_AUTO_KEEP_REAR = "auto_keep_rear";
+    static final String PREF_AUTO_KEEP_REAR = "auto_keep_rear";
     private static final String PREF_ECO_FACEDOWN = "eco_facedown";
     private static final String PREF_NOTIF_PERM_ASKED = "notif_perm_asked";
 
@@ -142,10 +142,13 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     private boolean installingShizuku = false;
     private String activeInstallStatus = "";
     private boolean petSessionActive = false;
+    private long lastLaunchOkAt = 0L;
+    private boolean guardStartPending = false;
     private boolean projecting = false;
     private boolean repinning = false;
     private boolean stopping = false;
     private int projectionRequest = 0;
+    private int stopRequest = 0;
     private boolean pendingLaunchAfterNotifPerm = false;
     private boolean pendingGuardAfterNotifPerm = false;
     private boolean justAuthorizedInWizard = false;
@@ -159,6 +162,20 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         if (act != null && !act.isDestroyed()) {
             act.runOnUiThread(() -> {
                 if (!act.isDestroyed()) {
+                    act.guardStartPending = false;
+                    act.syncPetSessionFromRuntime();
+                    act.refreshAllUi();
+                }
+            });
+        }
+    }
+
+    static void onRearInstanceDestroyed() {
+        MainActivity act = activeActivityRef.get();
+        if (act != null && !act.isDestroyed()) {
+            act.runOnUiThread(() -> {
+                if (!act.isDestroyed()) {
+                    act.lastLaunchOkAt = 0L;
                     act.syncPetSessionFromRuntime();
                     act.refreshAllUi();
                 }
@@ -194,6 +211,9 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     protected void onResume() {
         super.onResume();
         activeActivityRef = new WeakReference<>(this);
+        if (!RearGuardService.isRunning) {
+            guardStartPending = false;
+        }
         ShizukuBridge.requestBinderAsync(this);
         ShizukuBridge.captureOfficialRearRotation(this, ShizukuBridge.detectRearDisplayId(this));
         syncPetSessionFromRuntime();
@@ -226,7 +246,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             if (launchNext) {
                 executeProjectToRear(false);
             } else if (guardNext) {
-                toggleGuard(true, true);
+                enableAutoKeepWhileRunning();
             } else if (!hasNotificationPermission()) {
                 showToast("未开启通知权限，如需开启可再次点击前往系统设置");
             } else {
@@ -261,7 +281,14 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     }
 
     private void syncPetSessionFromRuntime() {
-        if (RearPetActivity.hasRearInstance() || RearGuardService.isRunning) {
+        if (stopping) {
+            petSessionActive = false;
+            lastLaunchOkAt = 0L;
+            return;
+        }
+        boolean freshLaunchGrace = lastLaunchOkAt > 0L
+                && (SystemClock.elapsedRealtime() - lastLaunchOkAt) < 1500L;
+        if (RearPetActivity.hasRearInstance() || RearGuardService.isRunning || freshLaunchGrace) {
             petSessionActive = true;
         } else if (!projecting && !repinning && !ShizukuBridge.isProjectionInFlight()) {
             petSessionActive = false;
@@ -269,6 +296,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     }
 
     private boolean isPetRunning() {
+        if (stopping) return false;
         return petSessionActive || RearPetActivity.hasRearInstance() || RearGuardService.isRunning;
     }
 
@@ -1016,21 +1044,23 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         autoKeepSwitch.setChecked(isAutoKeepEnabled());
         autoKeepSwitch.setOnCheckedChangeListener((btn, checked) -> {
             if (syncingSwitches) return;
-            prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, checked).apply();
             if (isPetRunning()) {
                 if (checked) {
                     if (maybeExplainNotificationBeforeAction(false, true)) {
                         return;
                     }
-                    toggleGuard(true, true);
+                    enableAutoKeepWhileRunning();
                 } else {
+                    prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, false).apply();
                     toggleGuard(false, false);
                     showToast("已关闭自动保持背屏常驻，当前仅单次显示");
+                    refreshAllUi();
                 }
             } else {
+                prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, checked).apply();
                 showToast(checked ? "已开启自动保持背屏常驻，开启桌宠时自动生效" : "已关闭自动常驻，下次开启桌宠仅单次显示");
+                refreshAllUi();
             }
-            refreshAllUi();
         });
         keepRow.addView(autoKeepSwitch);
         advancedContentBox.addView(keepRow);
@@ -1193,13 +1223,25 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     private void handleMoodSelect(int idx) {
         String key = MOOD_KEYS[idx];
         prefs.edit().putString("pet_mood", key).apply();
+        boolean liveOnRear = RearPetActivity.hasRearInstance();
         RearPetActivity.pushMoodIfRunning(key);
         refreshMoodButtonsUi();
-        if (isPetRunning()) {
-            showToast("背屏已切换为" + MOOD_FULL_NAMES[idx] + "（" + MOOD_DESCS[idx] + "）");
+        if (liveOnRear) {
+            showToast("已切换颜色：" + MOOD_FULL_NAMES[idx] + "（" + MOOD_DESCS[idx] + "）");
+        } else if (isPetRunning()) {
+            showToast("已保存配色：" + MOOD_FULL_NAMES[idx] + "，恢复背屏后自动生效");
         } else {
             showToast("已选中" + MOOD_FULL_NAMES[idx] + "，点击上方「开启背屏桌宠」即可生效");
         }
+    }
+
+    private void enableAutoKeepWhileRunning() {
+        if (toggleGuard(true, true)) {
+            prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, true).apply();
+        } else {
+            prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, false).apply();
+        }
+        refreshAllUi();
     }
 
     private boolean maybeExplainNotificationBeforeAction(boolean launchPetAfter, boolean startGuardAfter) {
@@ -1223,13 +1265,22 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                             pendingLaunchAfterNotifPerm = false;
                             pendingGuardAfterNotifPerm = false;
                             if (launchPetAfter) executeProjectToRear(false);
-                            else if (startGuardAfter) toggleGuard(true, true);
+                            else if (startGuardAfter) enableAutoKeepWhileRunning();
                         }
                     })
-                    .setNegativeButton(launchPetAfter ? "暂不开启，直接投屏" : "暂不开启", (d, w) -> {
+                    .setNegativeButton(launchPetAfter ? "暂不开启，直接投屏" : "跳过通知，仍开启常驻", (d, w) -> {
                         prefs.edit().putBoolean(PREF_NOTIF_PERM_ASKED, true).apply();
                         if (launchPetAfter) executeProjectToRear(false);
-                        else if (startGuardAfter) toggleGuard(true, true);
+                        else if (startGuardAfter) enableAutoKeepWhileRunning();
+                    })
+                    .setOnCancelListener(d -> {
+                        pendingLaunchAfterNotifPerm = false;
+                        pendingGuardAfterNotifPerm = false;
+                        if (startGuardAfter) {
+                            prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, false).apply();
+                            showToast("已取消开启自动保持背屏常驻");
+                        }
+                        refreshAllUi();
                     })
                     .show();
             return true;
@@ -1264,11 +1315,24 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     }
 
     private void handleRepinNowClick() {
+        if (!ShizukuBridge.isShizukuInstalled(this)) {
+            if (rootScroll != null) rootScroll.smoothScrollTo(0, 0);
+            showToast("请先在上方安装并启动 Shizuku");
+            refreshAllUi();
+            return;
+        }
         if (!ShizukuBridge.isBinderAlive()) {
             ShizukuBridge.requestBinderFromManager(this);
         }
+        if (!ShizukuBridge.isBinderAlive()) {
+            if (rootScroll != null) rootScroll.smoothScrollTo(0, 0);
+            showToast("请先打开 Shizuku 点击「启动」，显示正在运行后再恢复背屏");
+            refreshAllUi();
+            return;
+        }
         if (!ShizukuBridge.isPermissionGranted()) {
-            showToast("Shizuku 未就绪，请先确认 Shizuku 正在运行并已授权");
+            if (rootScroll != null) rootScroll.smoothScrollTo(0, 0);
+            showToast("请先在上方点击「一键授权 Shizuku」后再恢复背屏");
             refreshAllUi();
             return;
         }
@@ -1285,16 +1349,21 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         ShizukuBridge.launchOnRearDisplay(this, RearPetActivity.OFFLINE_URL, did, (ok, detail) -> {
             projecting = false;
             repinning = false;
-            if (request != projectionRequest || isDestroyed()) {
+            if (stopping || request != projectionRequest || isDestroyed()) {
                 if (!isDestroyed()) refreshAllUi();
                 return;
             }
             if (ok) {
+                lastLaunchOkAt = SystemClock.elapsedRealtime();
                 petSessionActive = true;
-                if (did == 1 && isAutoKeepEnabled() && !RearGuardService.isRunning) {
-                    toggleGuard(true, false);
+                if (!isManualRepin && did == 1 && isAutoKeepEnabled() && !RearGuardService.isRunning) {
+                    if (!toggleGuard(true, false)) {
+                        showToast("背屏桌宠已开启，但自动常驻未能启动，当前为单次显示");
+                        refreshAllUi();
+                        return;
+                    }
                 }
-                showToast(isManualRepin ? "已重新拉回背屏，翻到背面查看" : detail);
+                showToast(isManualRepin ? "已恢复到妙享背屏，翻到背面查看" : detail);
             } else {
                 showToast(detail);
             }
@@ -1304,14 +1373,20 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
 
     private void handleStopPetClick() {
         projectionRequest++;
+        int currentStop = ++stopRequest;
         projecting = false;
         repinning = false;
         stopping = true;
+        lastLaunchOkAt = 0L;
         petSessionActive = false;
         toggleGuard(false, false);
         refreshAllUi();
         ShizukuBridge.withdrawFromRearDisplay(this, (ok, detail) -> {
+            if (currentStop != stopRequest) return;
             stopping = false;
+            lastLaunchOkAt = 0L;
+            petSessionActive = (!ok && RearPetActivity.hasRearInstance()) || RearGuardService.isRunning;
+            syncPetSessionFromRuntime();
             if (!isDestroyed()) {
                 refreshAllUi();
                 showToast(detail);
@@ -1319,19 +1394,21 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         });
     }
 
-    private void toggleGuard(boolean enable, boolean toastOnResult) {
+    private boolean toggleGuard(boolean enable, boolean toastOnResult) {
         Intent svc = new Intent(this, RearGuardService.class);
         if (enable) {
             if (!ShizukuBridge.isPermissionGranted()) {
+                guardStartPending = false;
                 refreshAllUi();
                 if (toastOnResult) showToast("请先完成 Shizuku 授权再开启自动常驻");
-                return;
+                return false;
             }
             int did = ShizukuBridge.detectRearDisplayId(this);
             if (did != 1) {
+                guardStartPending = false;
                 refreshAllUi();
                 if (toastOnResult) showToast("未检测到小米妙享背屏");
-                return;
+                return false;
             }
             prefs.edit().putInt("display_id", did).apply();
             svc.setAction(RearGuardService.ACTION_START);
@@ -1339,16 +1416,24 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             svc.putExtra("eco_facedown", prefs.getBoolean(PREF_ECO_FACEDOWN, true));
             try {
                 startForegroundService(svc);
+                guardStartPending = true;
                 if (toastOnResult) showToast("已开启自动保持背屏常驻");
+                refreshAllUi();
+                return true;
             } catch (RuntimeException e) {
+                guardStartPending = false;
                 DiagLog.log("App", "startForegroundService failed: " + e);
-                if (toastOnResult) showToast("暂时无法开启后台常驻，请重试");
+                if (toastOnResult) showToast("暂时无法开启自动常驻，请重试");
+                refreshAllUi();
+                return false;
             }
         } else {
+            guardStartPending = false;
             stopService(svc);
             if (toastOnResult) showToast("已关闭自动保持背屏常驻");
+            refreshAllUi();
+            return true;
         }
-        refreshAllUi();
     }
 
     private void handleShizukuAuthorize() {
@@ -1793,22 +1878,48 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         }
 
         if (running) {
-            mainControlCard.setBackground(roundedBg(Color.parseColor("#0E1D24"), Color.parseColor("#266B62"), 16));
-            if (RearGuardService.isRunning) {
-                petRunStateTitle.setText("● 背屏桌宠运行中 · 自动常驻已开启");
-                petRunStateTitle.setTextColor(Color.parseColor("#7CFFBE"));
-                petRunStateSub.setText("锁屏或切走后会自动恢复背屏显示；若被临时遮挡可点右侧立即拉回");
+            boolean freshLaunchGrace = lastLaunchOkAt > 0L
+                    && (SystemClock.elapsedRealtime() - lastLaunchOkAt) < 1500L;
+            boolean shzBlocked = (RearGuardService.isRunning && RearGuardService.isShizukuIssue()) || !ready;
+            boolean pausedOrMissing = !freshLaunchGrace && (RearGuardService.isPausedOrTaskMissing()
+                    || !RearPetActivity.hasRearInstance());
+
+            if (shzBlocked) {
+                mainControlCard.setBackground(roundedBg(Color.parseColor("#1A1710"), Color.parseColor("#7A5C1B"), 16));
+                petRunStateTitle.setText("● 背屏桌宠已暂停 · 等待 Shizuku 就绪");
+                petRunStateTitle.setTextColor(Color.parseColor("#FFD166"));
+                petRunStateSub.setText("请先在上方启动并授权 Shizuku，完成后点击「一键恢复背屏」");
+            } else if (pausedOrMissing) {
+                mainControlCard.setBackground(roundedBg(Color.parseColor("#131C28"), Color.parseColor("#34E8FF"), 16));
+                petRunStateTitle.setText("● 背屏桌宠已暂停 · 等待恢复显示");
+                petRunStateTitle.setTextColor(Color.parseColor("#FFE299"));
+                petRunStateSub.setText("背屏画面已被收起或临时打断，点击「一键恢复背屏」即可重新显示");
             } else {
-                petRunStateTitle.setText("● 背屏桌宠运行中 · 单次显示");
-                petRunStateTitle.setTextColor(Color.parseColor("#7AF4FF"));
-                petRunStateSub.setText("已投送到背屏（当前未开自动常驻，可在底部高级设置中开启）");
+                mainControlCard.setBackground(roundedBg(Color.parseColor("#0E1D24"), Color.parseColor("#266B62"), 16));
+                if (RearGuardService.isRunning || guardStartPending) {
+                    petRunStateTitle.setText("● 背屏桌宠运行中 · 自动常驻已开启");
+                    petRunStateTitle.setTextColor(Color.parseColor("#7CFFBE"));
+                    petRunStateSub.setText("锁屏或切走后会自动恢复背屏显示；若被临时遮挡可点右侧立即拉回");
+                } else {
+                    petRunStateTitle.setText("● 背屏桌宠运行中 · 单次显示");
+                    petRunStateTitle.setTextColor(Color.parseColor("#7AF4FF"));
+                    petRunStateSub.setText("已投送到背屏（当前未开自动常驻，可在底部高级设置中开启）");
+                }
             }
             startPetBtn.setVisibility(View.GONE);
             runningActionsRow.setVisibility(View.VISIBLE);
             stopPetBtn.setEnabled(!repinning);
             stopPetBtn.setText("停止背屏桌宠");
             repinPetBtn.setEnabled(!repinning);
-            repinPetBtn.setText(repinning ? "正在拉回…" : "立即拉回背屏");
+            if (shzBlocked || pausedOrMissing) {
+                repinPetBtn.setText(repinning ? "正在恢复…" : "一键恢复背屏");
+                repinPetBtn.setBackground(roundedBg(Color.parseColor("#0D3B4C"), Color.parseColor("#34E8FF"), 12));
+                repinPetBtn.setTextColor(Color.parseColor("#7AF4FF"));
+            } else {
+                repinPetBtn.setText(repinning ? "正在拉回…" : "立即拉回背屏");
+                repinPetBtn.setBackground(roundedBg(Color.parseColor("#112838"), Color.parseColor("#2E6F8E"), 12));
+                repinPetBtn.setTextColor(Color.parseColor("#8CF6FF"));
+            }
         } else {
             mainControlCard.setBackground(roundedBg(Color.parseColor("#111722"),
                     Color.parseColor(ready ? "#2A5875" : "#243044"), 16));
@@ -1850,8 +1961,10 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             b.setTextColor(fg);
         }
         if (currentMoodText != null) {
-            if (isPetRunning()) {
+            if (RearPetActivity.hasRearInstance()) {
                 currentMoodText.setText("当前显示：" + MOOD_FULL_NAMES[activeIdx] + "（" + MOOD_DESCS[activeIdx] + "） · 点击实时切换");
+            } else if (isPetRunning()) {
+                currentMoodText.setText("已保存配色：" + MOOD_FULL_NAMES[activeIdx] + "（" + MOOD_DESCS[activeIdx] + "） · 恢复背屏后自动生效");
             } else {
                 currentMoodText.setText("已选颜色：" + MOOD_FULL_NAMES[activeIdx] + "（" + MOOD_DESCS[activeIdx] + "） · 开启背屏桌宠后生效");
             }
@@ -1862,7 +1975,9 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     private void refreshAdvancedUi() {
         syncingSwitches = true;
         if (autoKeepSwitch != null) {
-            autoKeepSwitch.setChecked(isAutoKeepEnabled());
+            boolean guardActive = RearGuardService.isRunning || guardStartPending;
+            boolean switchOn = isPetRunning() ? guardActive : isAutoKeepEnabled();
+            autoKeepSwitch.setChecked(switchOn);
         }
         if (ecoFaceDownSwitch != null) {
             ecoFaceDownSwitch.setChecked(prefs.getBoolean(PREF_ECO_FACEDOWN, true));
