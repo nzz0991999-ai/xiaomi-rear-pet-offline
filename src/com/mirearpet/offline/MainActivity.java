@@ -276,7 +276,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     @Override
     public void onLogUpdated() {
         if (diagLogView != null) {
-            diagLogView.setText(DiagLog.getTailText(20));
+            diagLogView.setText(diagnosticSummary());
         }
     }
 
@@ -1194,10 +1194,9 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         diagContentBox.addView(diagBtnRow);
 
         diagLogView = new TextView(this);
-        diagLogView.setText(DiagLog.getTailText(20));
+        diagLogView.setText(diagnosticSummary());
         diagLogView.setTextColor(Color.parseColor("#9BC0D9"));
-        diagLogView.setTextSize(10f);
-        diagLogView.setTypeface(Typeface.MONOSPACE);
+        diagLogView.setTextSize(13f);
         diagLogView.setTextIsSelectable(true);
         diagLogView.setBackground(roundedBg(Color.parseColor("#070A10"), Color.parseColor("#1E2C3E"), 10));
         diagLogView.setPadding(dp(10), dp(8), dp(10), dp(8));
@@ -1315,6 +1314,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     }
 
     private void handleRepinNowClick() {
+        if (projecting || repinning || stopping || ShizukuBridge.isProjectionInFlight()) return;
         if (!ShizukuBridge.isShizukuInstalled(this)) {
             if (rootScroll != null) rootScroll.smoothScrollTo(0, 0);
             showToast("请先在上方安装并启动 Shizuku");
@@ -1342,11 +1342,9 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     private void executeProjectToRear(boolean isManualRepin) {
         int did = ShizukuBridge.detectRearDisplayId(this);
         prefs.edit().putInt("display_id", did).apply();
-        projecting = !isManualRepin;
-        repinning = isManualRepin;
-        refreshAllUi();
-        int request = ++projectionRequest;
-        ShizukuBridge.launchOnRearDisplay(this, RearPetActivity.OFFLINE_URL, did, (ok, detail) -> {
+        if (projecting || repinning || stopping || ShizukuBridge.isProjectionInFlight()) return;
+        int request = projectionRequest + 1;
+        if (!ShizukuBridge.launchOnRearDisplay(this, RearPetActivity.OFFLINE_URL, did, isManualRepin, (ok, detail) -> {
             projecting = false;
             repinning = false;
             if (stopping || request != projectionRequest || isDestroyed()) {
@@ -1356,19 +1354,19 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             if (ok) {
                 lastLaunchOkAt = SystemClock.elapsedRealtime();
                 petSessionActive = true;
-                if (!isManualRepin && did == 1 && isAutoKeepEnabled() && !RearGuardService.isRunning) {
-                    if (!toggleGuard(true, false)) {
-                        showToast("背屏桌宠已开启，但自动常驻未能启动，当前为单次显示");
-                        refreshAllUi();
-                        return;
-                    }
-                }
                 showToast(isManualRepin ? "已恢复到妙享背屏，翻到背面查看" : detail);
             } else {
                 showToast(detail);
             }
             refreshAllUi();
-        });
+        })) {
+            showToast(did != 1 ? "未检测到小米妙享背屏，请确认系统设置中已开启背屏" : "正在开启背屏桌宠，请稍候");
+            return;
+        }
+        projectionRequest = request;
+        projecting = !isManualRepin;
+        repinning = isManualRepin;
+        refreshAllUi();
     }
 
     private void handleStopPetClick() {
@@ -1633,6 +1631,12 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         showToast(text);
     }
 
+    private String diagnosticSummary() {
+        String auth = ShizukuBridge.isPermissionGranted() ? "已授权" : ShizukuBridge.isBinderAlive() ? "待授权" : "未连接";
+        return "Shizuku：" + auth + "\n背屏桌宠：" + (RearPetActivity.isVisible ? "正在显示" : "未显示")
+                + "\n自动常驻：" + (RearGuardService.isRunning ? "运行中" : "未开启");
+    }
+
     private void copyLogsToClipboard() {
         try {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -1647,7 +1651,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                         + " Grd=" + (RearGuardService.isRunning ? "ON" : "OFF")
                         + " d" + did + "=" + ShizukuBridge.getDisplayState(this, did)
                         + " r" + curRot + "/" + offRot;
-                String compact = DiagLog.getCompactSummary(header, 280);
+                String compact = header + "\n" + DiagLog.getTailText(100);
                 cm.setPrimaryClip(ClipData.newPlainText("MiRearPetOffline_DiagLog", compact));
                 showToast("已复制诊断信息，可直接粘贴反馈");
             }
@@ -1812,7 +1816,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             step3Badge.setText("已就绪");
             step3Badge.setTextColor(Color.parseColor("#7AF4FF"));
             wizardStartPetBtn.setVisibility(View.VISIBLE);
-            wizardStartPetBtn.setEnabled(!projecting);
+            wizardStartPetBtn.setEnabled(!projecting && !ShizukuBridge.isProjectionInFlight());
             wizardStartPetBtn.setText(projecting ? "正在开启背屏桌宠…" : "开启背屏桌宠");
         }
     }
@@ -1910,7 +1914,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             runningActionsRow.setVisibility(View.VISIBLE);
             stopPetBtn.setEnabled(!repinning);
             stopPetBtn.setText("停止背屏桌宠");
-            repinPetBtn.setEnabled(!repinning);
+            repinPetBtn.setEnabled(!repinning && !projecting && !ShizukuBridge.isProjectionInFlight());
             if (shzBlocked || pausedOrMissing) {
                 repinPetBtn.setText(repinning ? "正在恢复…" : "一键恢复背屏");
                 repinPetBtn.setBackground(roundedBg(Color.parseColor("#0D3B4C"), Color.parseColor("#34E8FF"), 12));
@@ -1934,7 +1938,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             }
             runningActionsRow.setVisibility(View.GONE);
             startPetBtn.setVisibility(View.VISIBLE);
-            startPetBtn.setEnabled(!projecting);
+            startPetBtn.setEnabled(!projecting && !ShizukuBridge.isProjectionInFlight());
             startPetBtn.setText(projecting ? "正在开启背屏桌宠…" : "开启背屏桌宠");
             if (ready) {
                 startPetBtn.setBackground(roundedBg(Color.parseColor("#0D3B4C"), Color.parseColor("#34E8FF"), 12));

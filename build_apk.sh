@@ -19,6 +19,11 @@ DIST_DIR="$SCRIPT_DIR/dist"
 KEYSTORE="$SCRIPT_DIR/mirearpet_offline.jks"
 ASSETS_DIR="$SCRIPT_DIR/assets"
 
+if [[ ! -f "$KEYSTORE" && "${ALLOW_CREATE_KEYSTORE:-0}" != 1 ]]; then
+  echo "缺少原签名密钥 $KEYSTORE，请先恢复备份。仅新建独立签名时设置 ALLOW_CREATE_KEYSTORE=1。" >&2
+  exit 1
+fi
+
 if [[ ! -f "$ASSETS_DIR/pet.html" ]]; then
   echo "ERROR: assets/pet.html not found at $ASSETS_DIR/pet.html"
   exit 1
@@ -78,7 +83,7 @@ echo "[5/6] Packaging classes.dex & aligning APK..."
 "$BUILD_TOOLS/zipalign" -f -p 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
 
 echo "[6/6] Signing APK (v1 + v2 + v3)..."
-if [[ ! -f "$KEYSTORE" ]]; then
+if [[ ! -f "$KEYSTORE" && "${ALLOW_CREATE_KEYSTORE:-0}" == 1 ]]; then
   keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
     -storepass mirearpet2026 \

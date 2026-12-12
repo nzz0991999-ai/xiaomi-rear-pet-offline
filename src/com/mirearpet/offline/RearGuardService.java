@@ -55,7 +55,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     private boolean probingCamera = true;
     private boolean pendingManualRepin;
     private boolean ecoEnabled;
-    private boolean ecoSleeping;
+    private volatile boolean ecoSleeping;
     private boolean flat;
     private long lastMotionSample = -1;
     private int frontState = Display.STATE_UNKNOWN;
@@ -115,12 +115,24 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         }
     }
 
+    static boolean startIfPreferred(android.content.Context app) {
+        android.content.SharedPreferences prefs = app.getSharedPreferences(RearPetActivity.PREFS_NAME, MODE_PRIVATE);
+        if (isRunning || !prefs.getBoolean(MainActivity.PREF_AUTO_KEEP_REAR, true)) return true;
+        try {
+            return app.startForegroundService(new Intent(app, RearGuardService.class).setAction(ACTION_START)
+                    .putExtra("display_id", 1).putExtra("eco_facedown", prefs.getBoolean("eco_facedown", true))) != null;
+        } catch (RuntimeException e) {
+            DiagLog.log("Guard", e.toString());
+            return false;
+        }
+    }
+
     public static void notifyFreshProjection() {
         RearGuardService guard = activeInstance;
         if (guard == null || !isRunning) return;
         guard.handler.post(() -> {
             guard.markRecovered();
-            guard.setEcoSleeping(false);
+            if (!guard.flat) guard.setEcoSleeping(false);
         });
     }
 
@@ -395,7 +407,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         }
         if ("guard_repin_user".equals(mode)) return true;
         if (!ShizukuBridge.isDisplayAwake(this, 1)) return false;
-        return "guard_repin".equals(mode) || frontOffAndLocked();
+        return frontOffAndLocked() && !ecoSleeping;
     }
 
     private void checkGuard(boolean forced) {
@@ -422,7 +434,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         pendingManualRepin = false;
 
         long now = SystemClock.elapsedRealtime();
-        if ((lostTask || !RearPetActivity.hasRearInstance())
+        if (!forced && (lostTask || !RearPetActivity.hasRearInstance())
                 && !(RearPetActivity.isVisible && RearPetActivity.activeDisplayId == 1)) {
             recoverMissingTask(now);
             return;
@@ -431,7 +443,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             if (status != Status.ACTIVE || lostTask) markRecovered();
             return;
         }
-        if (!forced && failedRepins >= MAX_REPIN_ATTEMPTS) {
+        if (!forced && (!frontOffAndLocked() || ecoSleeping || failedRepins >= MAX_REPIN_ATTEMPTS)) {
             setStatus(Status.PAUSED);
             return;
         }
@@ -479,7 +491,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             } else if (ok) {
                 markRecovered();
             } else if (output.contains("OK:yield:") || output.contains("OK:defer")) {
-                if (lostTask) setStatus(Status.PAUSED);
+                setStatus(Status.PAUSED);
                 if ("guard_recreate".equals(mode)) recreateAttempted = false;
                 if ("guard_start".equals(mode)) directAttempts = Math.max(0, directAttempts - 1);
                 if ("guard_repin_user".equals(mode) && output.equals("OK:defer")) pendingManualRepin = true;
@@ -489,13 +501,16 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             } else if (repin) {
                 failedRepins++;
                 setStatus(Status.PAUSED);
-                if (failedRepins < MAX_REPIN_ATTEMPTS) {
+                if (failedRepins >= MAX_REPIN_ATTEMPTS && output.contains("OK:refront_pending")) {
+                    lostTask = true;
+                    scheduleCheck(1500);
+                } else if (failedRepins < MAX_REPIN_ATTEMPTS) {
                     long delay = 3500L << failedRepins;
                     nextRepinAt = SystemClock.elapsedRealtime() + delay;
                     scheduleCheck(delay);
                 }
             } else {
-                if (output.contains("OK:refront_pending")) lostTask = false;
+                if (output.contains("OK:refront_pending")) lostTask = true;
                 setStatus(Status.PAUSED);
                 if (!lostTask || directAttempts < MAX_DIRECT_ATTEMPTS || !recreateAttempted) {
                     scheduleCheck(Math.max(1500, nextRecoveryAt - SystemClock.elapsedRealtime()));

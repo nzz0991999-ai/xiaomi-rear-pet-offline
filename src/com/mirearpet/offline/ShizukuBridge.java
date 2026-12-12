@@ -295,47 +295,74 @@ public final class ShizukuBridge {
     }
 
     public static ShellResult runShellSync(String[] cmd) {
-        IShizukuService s = service;
-        if (s == null || !isBinderAlive()) {
-            return new ShellResult(false, -1, "Shizuku 未连接");
+        return runShellSync(cmd, 12000, null);
+    }
+
+    private static java.io.InputStream stream(ParcelFileDescriptor fd) {
+        return fd == null ? null : new ParcelFileDescriptor.AutoCloseInputStream(fd);
+    }
+
+    private static ShellResult runShellSync(String[] cmd, int timeoutMs,
+                                             java.util.function.Predicate<String> gate) {
+        // Include remote process creation, pipe setup and exitValue in the same budget.
+        java.util.concurrent.atomic.AtomicReference<IRemoteProcess> running = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.FutureTask<ShellResult> task = new java.util.concurrent.FutureTask<>(
+                () -> runRemote(cmd, timeoutMs, gate, running));
+        Thread worker = new Thread(task, "RearPetCommand");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            return task.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            task.cancel(true);
+            destroyRemote(running.getAndSet(null));
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return new ShellResult(false, -1, e instanceof java.util.concurrent.TimeoutException ? "命令超时" : "命令中断");
         }
+    }
+
+    // Shizuku's IRemoteProcess exposes only destroy; never block EXEC on cleanup IPC.
+    private static void destroyRemote(IRemoteProcess proc) {
+        if (proc == null) return;
+        Thread cleanup = new Thread(() -> {
+            try { proc.destroy(); } catch (Exception ignored) {}
+        }, "RearPetDestroy");
+        cleanup.setDaemon(true);
+        cleanup.start();
+    }
+
+    private static ShellResult runRemote(String[] cmd, int timeoutMs, java.util.function.Predicate<String> gate,
+                                         java.util.concurrent.atomic.AtomicReference<IRemoteProcess> running) {
+        IShizukuService s = service;
+        if (s == null || !isBinderAlive()) return new ShellResult(false, -1, "Shizuku 未连接");
         IRemoteProcess proc = null;
         try {
             proc = s.newProcess(cmd, null, null);
-            if (proc == null) {
-                return new ShellResult(false, -1, "newProcess 返回空");
+            running.set(proc);
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            if (proc == null) return new ShellResult(false, -1, "newProcess 返回空");
+            try (java.io.OutputStream reply = gate == null ? null :
+                    new ParcelFileDescriptor.AutoCloseOutputStream(proc.getOutputStream())) {
+                PipeDrain err = new PipeDrain(stream(proc.getErrorStream()), null);
+                PipeDrain out = new PipeDrain(stream(proc.getInputStream()), gate == null ? null : query -> {
+                    boolean allow = false;
+                    try { allow = gate.test(query); } catch (RuntimeException ignored) {}
+                    try {
+                        reply.write(allow ? '1' : '0');
+                        reply.flush();
+                    } catch (java.io.IOException ignored) {}
+                });
+                if (!proc.waitForTimeout(timeoutMs, "MILLISECONDS")) {
+                    return new ShellResult(false, -1, "命令超时");
+                }
+                int code = proc.exitValue();
+                return new ShellResult(code == 0, code, (out.result() + "\n" + err.result()).trim());
             }
-            StringBuilder sb = new StringBuilder();
-            try (ParcelFileDescriptor inFd = proc.getInputStream();
-                 ParcelFileDescriptor errFd = proc.getErrorStream()) {
-                if (inFd != null) {
-                    try (BufferedReader br = new BufferedReader(new InputStreamReader(new ParcelFileDescriptor.AutoCloseInputStream(inFd)))) {
-                        String line;
-                        while ((line = br.readLine()) != null) {
-                            sb.append(line).append('\n');
-                        }
-                    }
-                }
-                if (errFd != null) {
-                    try (BufferedReader br = new BufferedReader(new InputStreamReader(new ParcelFileDescriptor.AutoCloseInputStream(errFd)))) {
-                        String line;
-                        while ((line = br.readLine()) != null) {
-                            sb.append(line).append('\n');
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {}
-            int code = proc.waitFor();
-            return new ShellResult(code == 0, code, sb.toString().trim());
-        } catch (Throwable t) {
-            lastError = String.valueOf(t.getMessage());
+        } catch (Exception e) {
+            lastError = String.valueOf(e.getMessage());
             return new ShellResult(false, -1, lastError);
         } finally {
-            if (proc != null) {
-                try {
-                    proc.destroy();
-                } catch (Throwable ignored) {}
-            }
+            if (proc != null && running.compareAndSet(proc, null)) destroyRemote(proc);
         }
     }
 
@@ -448,39 +475,50 @@ public final class ShizukuBridge {
         void onComplete(boolean ok, String detail);
     }
 
-    public static void launchOnRearDisplay(Context ctx, String url, int displayId, LaunchCallback cb) {
-        if (displayId != 1) {
-            postCallback(cb, false, "未检测到小米妙享背屏，请确认系统设置中已开启背屏");
-            return;
-        }
-        if (projectionInFlight) {
-            postCallback(cb, false, "正在开启背屏桌宠，请稍候");
-            return;
-        }
+    private static volatile long generation;
+
+    static synchronized boolean launchOnRearDisplay(Context ctx, String url, int displayId,
+                                                   boolean manualRepin, LaunchCallback cb) {
+        if (displayId != 1 || projectionInFlight) return false;
         Context app = ctx.getApplicationContext();
         projectionInFlight = true;
+        long request = ++generation;
         EXEC.execute(() -> {
+            boolean ok = false;
+            String message = "未能在背屏打开桌宠，请确认妙享背屏已开启后重试";
             try {
                 if (!isBinderAlive()) requestBinderFromManager(app);
                 if (!isPermissionGranted()) {
-                    postCallback(cb, false, "请先启动并授权 Shizuku，再点击「开启背屏桌宠」");
-                    return;
-                }
-                captureOfficialRearRotation(app, displayId);
-                ShellResult result = runRearHelper(app, "project", url);
-                DiagLog.log("Helper", "投屏 exit=" + result.exitCode + " " + result.output);
-                if (confirmedOnRear(result.output)) {
-                    RearGuardService.notifyFreshProjection();
-                    postCallback(cb, true, "背屏桌宠已开启，把手机翻到背面看看吧");
-                } else if (result.output.contains("OK:yield:")) {
-                    postCallback(cb, false, "相机或通话正在使用屏幕，结束后再试");
+                    message = "请先启动并授权 Shizuku，再点击「开启背屏桌宠」";
                 } else {
-                    postCallback(cb, false, "未能在背屏打开桌宠，请确认妙享背屏已开启后重试");
+                    captureOfficialRearRotation(app, displayId);
+                    ShellResult result = runRearHelper(app, "project", url, null);
+                    DiagLog.log("Helper", "投屏 exit=" + result.exitCode + " " + result.output);
+                    ok = result.ok && confirmedOnRear(result.output);
+                    if (ok) message = "背屏桌宠已开启，把手机翻到背面看看吧";
+                    else if (result.output.contains("OK:yield:")) message = "相机或通话正在使用屏幕，结束后再试";
                 }
+            } catch (RuntimeException e) {
+                DiagLog.log("Bridge", e.toString());
             } finally {
-                projectionInFlight = false;
+                boolean success = ok;
+                String detail = message;
+                MAIN.post(() -> {
+                    projectionInFlight = false;
+                    boolean accepted = success && request == generation;
+                    String text = detail;
+                    if (accepted) {
+                        RearGuardService.notifyFreshProjection();
+                        if (!manualRepin && !RearGuardService.startIfPreferred(app)) {
+                            text = "背屏桌宠已开启，但自动常驻未能启动，当前为单次显示";
+                        }
+                    }
+                    notifyListeners();
+                    cb.onComplete(accepted, text);
+                });
             }
         });
+        return true;
     }
 
     static boolean confirmedOnRear(String output) {
@@ -499,19 +537,24 @@ public final class ShizukuBridge {
                 postCallback(cb, false, "Shizuku 未授权或未连接");
                 return;
             }
-            ShellResult result = runRearHelper(app, mode, RearPetActivity.OFFLINE_URL);
+            ShellResult result = runRearHelper(app, mode, RearPetActivity.OFFLINE_URL, guard);
             if (!result.output.contains("OK:already_on_rear")) {
                 DiagLog.log("Guard", mode + " exit=" + result.exitCode + " " + result.output);
             }
-            postCallback(cb, confirmedOnRear(result.output), result.output);
+            postCallback(cb, result.ok && confirmedOnRear(result.output), result.output);
         });
     }
 
-    private static ShellResult runRearHelper(Context app, String mode, String url) {
+    private static ShellResult runRearHelper(Context app, String mode, String url, RearGuardService guard) {
+        String token = java.util.UUID.randomUUID().toString();
         return runShellSync(new String[]{
                 "sh", "-c",
-                "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.offline.RearShellHelper \"$2\" \"$3\" 1 \"$4\"",
-                "_", app.getApplicationInfo().sourceDir, mode, app.getPackageName(), url
+                "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.offline.RearShellHelper \"$2\" \"$3\" 1 \"$4\" \"$5\"",
+                "_", app.getApplicationInfo().sourceDir, mode, app.getPackageName(), url, token
+        }, "project".equals(mode) ? 25000 : 12000, query -> {
+            if ("stage".equals(query)) return RearPetActivity.stageStopped(token);
+            if ("wake".equals(query)) return !RearPetActivity.ecoBlack();
+            return "guard".equals(query) && guard != null && !projectionInFlight && guard.canRunRecovery(mode);
         });
     }
 
@@ -545,7 +588,7 @@ public final class ShizukuBridge {
 
     /**
      * Starts a persistent privileged shell daemon that holds a Display-1-only SCREEN_BRIGHT_WAKE_LOCK
-     * and responds instantly to "refront" / "wake" commands when the front screen locks.
+     * and responds instantly to "wake" commands when the front screen locks.
      */
     public static void ensureRearKeepAlive(RearGuardService guard) {
         DAEMON_EXEC.execute(() -> {
@@ -577,6 +620,7 @@ public final class ShizukuBridge {
             };
             final IRemoteProcess proc = s.newProcess(cmd, null, null);
             if (proc == null) return;
+            new PipeDrain(stream(proc.getErrorStream()), null);
             keepAliveProc = proc;
             ParcelFileDescriptor outFd = proc.getOutputStream();
             final java.io.OutputStream stdinStream = outFd != null
@@ -585,7 +629,7 @@ public final class ShizukuBridge {
             keepAliveStdin = stdinStream;
             ParcelFileDescriptor inFd = proc.getInputStream();
             if (inFd != null) {
-                new Thread(() -> {
+                Thread reader = new Thread(() -> {
                     try (BufferedReader br = new BufferedReader(new InputStreamReader(new ParcelFileDescriptor.AutoCloseInputStream(inFd)))) {
                         String line;
                         while ((line = br.readLine()) != null) {
@@ -602,7 +646,9 @@ public final class ShizukuBridge {
                             DiagLog.log("KeepAlive", "背屏常亮守护进程已退出");
                         }
                     }
-                }, "KeepAliveReader").start();
+                }, "KeepAliveReader");
+                reader.setDaemon(true);
+                reader.start();
             }
             DiagLog.log("KeepAlive", "已启动背屏常亮守护进程 (displayId=" + displayId + ")");
         } catch (Throwable t) {
@@ -641,7 +687,7 @@ public final class ShizukuBridge {
         IRemoteProcess proc = keepAliveProc;
         keepAliveProc = null;
         if (proc != null) {
-            try { proc.destroy(); } catch (Throwable ignored) {}
+            destroyRemote(proc);
         }
     }
 
@@ -670,6 +716,7 @@ public final class ShizukuBridge {
     }
 
     public static void withdrawFromRearDisplay(Context ctx, LaunchCallback cb) {
+        generation++;
         final Context app = ctx.getApplicationContext();
         EXEC.execute(() -> {
             DiagLog.log("Bridge", "withdrawFromRearDisplay start");

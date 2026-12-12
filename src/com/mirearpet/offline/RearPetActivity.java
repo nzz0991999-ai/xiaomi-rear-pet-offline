@@ -60,7 +60,18 @@ public class RearPetActivity extends Activity {
     private float lastSensorZ = 0f;
     private int webViewCreatedDisplayId = -1;
     private boolean manualStaging;
-    private boolean stoppedOnFront;
+    private volatile boolean stoppedOnFront;
+    private String stageToken;
+
+    static boolean stageStopped(String token) {
+        RearPetActivity a = rearInstanceRef.get();
+        return a != null && a.stoppedOnFront && token.equals(a.stageToken) && !a.isFinishing();
+    }
+
+    static boolean ecoBlack() {
+        RearPetActivity a = rearInstanceRef.get();
+        return a != null && a.currentEcoBlack;
+    }
     private boolean hasEverBeenOnRearDisplay = false;
     private volatile boolean currentEcoBlack = false;
     private boolean lastJsSuspended = false;
@@ -322,6 +333,7 @@ public class RearPetActivity extends Activity {
             manualStaging = currentDisplayId() == Display.DEFAULT_DISPLAY
                     && getIntent().getBooleanExtra("manual_stage", false);
             if (manualStaging) {
+                stageToken = getIntent().getStringExtra("stage_token");
                 applyRearLockscreenPolicy(Display.DEFAULT_DISPLAY);
                 getWindow().setBackgroundDrawableResource(android.R.color.transparent);
                 handler.postDelayed(stagingTimeout, 12_000);

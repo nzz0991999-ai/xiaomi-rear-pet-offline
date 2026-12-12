@@ -59,6 +59,8 @@ public final class AppUpdater {
     private static final int MAX_META = 64 * 1024;
     private static final long HEAD_START_MS = 1200;
     private static final long SOURCE_DEADLINE_MS = 12000;
+    private static final long MAX_SESSION_MS = TimeUnit.MINUTES.toMillis(10);
+    private static final long STALL_MS = 15000;
     private static final long INSTALL_TIMEOUT_MS = 60000;
     private static final long CONFIRM_TIMEOUT_MS = 120000;
     private static final long SESSION_GRACE_MS = 1800;
@@ -288,6 +290,10 @@ public final class AppUpdater {
             HttpURLConnection connection = (HttpURLConnection) url.openConnection();
             attempt.connection = connection;
             connection.setInstanceFollowRedirects(false);
+            if (metadata) {
+                connection.setUseCaches(false);
+                connection.setRequestProperty("Cache-Control", "no-cache");
+            }
             connection.setConnectTimeout(attempt.timeout(2500));
             // Android applies the socket read timeout when the request starts.
             // The race independently cancels a candidate whose headers miss the deadline.
@@ -336,6 +342,7 @@ public final class AppUpdater {
         try (InputStream in = connection.getInputStream()) {
             byte[] bytes = new byte[8192];
             int size = 0;
+            int checkpoint = 0;
             while (true) {
                 checkBodyDeadline(deadline);
                 int count = in.read(bytes);
@@ -343,7 +350,16 @@ public final class AppUpdater {
                 size += count;
                 if (size > limit) throw new VerificationException("文件超出大小限制，请重新下载");
                 out.write(bytes, 0, count);
-                if (job != null) job.progress(size, total);
+                if (job != null) {
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - job.lastProgress >= STALL_MS) throw new SocketTimeoutException();
+                    // A few bytes per socket timeout must not monopolize the full download budget.
+                    if (size - checkpoint >= 1024) {
+                        checkpoint = size;
+                        job.lastProgress = now;
+                    }
+                    job.progress(size, total);
+                }
             }
             if (total >= 0 && total != size) throw new IOException("下载中断，请重试");
             checkBodyDeadline(deadline);
@@ -383,6 +399,16 @@ public final class AppUpdater {
                 try {
                     Attempt<UpdateInfo> winner = race(app, "metadata", VERSION_URL, java.util.Collections.emptySet(),
                             Long.MAX_VALUE, attempt -> readVersion(attempt, current));
+                    if (manual && !"direct".equals(winner.source.id)) {
+                        // A fast proxy may have cached yesterday's manifest.
+                        try {
+                            Source direct = new Source("direct", "", VERSION_URL + "?check=" + System.currentTimeMillis());
+                            UpdateInfo fresh = readVersion(new Attempt<>(direct, SystemClock.elapsedRealtime() + 5500), current);
+                            if (fresh.remoteVersionCode >= winner.value.remoteVersionCode) winner.value = fresh;
+                        } catch (Exception e) {
+                            DiagLog.log("Update", "源站复核失败，沿用已校验镜像");
+                        }
+                    }
                     remember(app, "metadata", winner.source);
                     result = winner.value;
                 } catch (NoSourceException primaryFailure) {
@@ -442,16 +468,20 @@ public final class AppUpdater {
         final long version;
         File apk;
         int sessionId = -1;
+        long startedAt;
+        long targetVersion;
+        long previousInstall;
+        volatile long lastProgress;
         boolean awaitingPermission;
         boolean confirmShown;
         boolean committing;
+        boolean offeredRecovery;
         long sessionMissingSince = -1;
         final Runnable reconcileTask = () -> reconcile(this);
         Intent confirmation;
         String status = "正在连接下载源…";
         long progressAt;
         volatile int downloadAttempt;
-        Runnable timeout;
 
         InstallJob(Context app, UpdateInfo update) {
             this.app = app;
@@ -543,8 +573,11 @@ public final class AppUpdater {
     private static void downloadWinner(InstallJob job, HttpURLConnection connection, File cache, long deadline)
             throws Exception {
         File temp = null;
-        ScheduledFuture<?> cutoff = DEADLINES.schedule(() -> NETWORK.execute(connection::disconnect),
-                Math.max(0, deadline - SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS);
+        job.lastProgress = SystemClock.elapsedRealtime();
+        ScheduledFuture<?> cutoff = DEADLINES.scheduleAtFixedRate(() -> {
+            long now = SystemClock.elapsedRealtime();
+            if (now >= deadline || now - job.lastProgress >= STALL_MS) NETWORK.execute(connection::disconnect);
+        }, 500, 500, TimeUnit.MILLISECONDS);
         try {
             job.downloadAttempt++;
             job.progressAt = 0;
@@ -620,14 +653,51 @@ public final class AppUpdater {
         return result.toString();
     }
 
+    private static android.content.SharedPreferences sessions(Context app) {
+        return app.getSharedPreferences("pending_install", Context.MODE_PRIVATE);
+    }
+
+    private static void restoreSession(Context context) {
+        if (active != null) return;
+        Context app = context.getApplicationContext();
+        android.content.SharedPreferences saved = sessions(app);
+        int id = saved.getInt("id", -1);
+        if (id < 0) return;
+        long version = saved.getLong("version", 0);
+        InstallJob job = new InstallJob(app, saved.getBoolean("shizuku", false) ? null :
+                new UpdateInfo(true, "", version, "", "", "", "", ""));
+        job.sessionId = id;
+        job.targetVersion = version;
+        job.previousInstall = saved.getLong("previous", 0);
+        job.startedAt = saved.getLong("started", 0);
+        job.apk = new File(app.getCacheDir(), job.shizuku ? "install-shizuku.apk" : "install-update.apk");
+        job.status = "正在核对系统安装状态…";
+        active = job;
+        scheduleReconcile(job, 250);
+    }
+
+    private static void saveSession(InstallJob job, int id) throws IOException {
+        PackageInfo target = job.app.getPackageManager().getPackageArchiveInfo(job.apk.getPath(), 0);
+        if (target == null) throw new IOException("无法读取目标版本");
+        job.targetVersion = target.getLongVersionCode();
+        job.startedAt = System.currentTimeMillis();
+        try {
+            job.previousInstall = installedPackage(job.app, job.packageName(), 0).lastUpdateTime;
+        } catch (PackageManager.NameNotFoundException ignored) {}
+        if (!sessions(job.app).edit().putInt("id", id).putBoolean("shizuku", job.shizuku)
+                .putLong("version", job.targetVersion).putLong("previous", job.previousInstall)
+                .putLong("started", job.startedAt).commit()) throw new IOException("无法保存安装会话");
+    }
+
     static void onResume(MainActivity activity) {
         foreground = activity;
+        restoreSession(activity);
         render();
         InstallJob job = active;
         if (job == null) return;
         if (job.sessionId >= 0) {
             if (job.confirmation != null) showConfirmation(job);
-            else if (job.confirmShown) scheduleReconcile(job, 250);
+            else scheduleReconcile(job, 250);
         } else if (job.apk != null && !job.committing) {
             if (job.awaitingPermission && !job.app.getPackageManager().canRequestPackageInstalls()) {
                 finish(job, "请开启「允许来自此来源的应用」后重试，安装包已保留", false);
@@ -683,6 +753,7 @@ public final class AppUpdater {
             params.setSize(job.apk.length());
             id = installer.createSession(params);
             int sessionId = id;
+            saveSession(job, id);
             try (PackageInstaller.Session session = installer.openSession(id);
                  FileInputStream in = new FileInputStream(job.apk)) {
                 try (OutputStream out = session.openWrite("package.apk", 0, job.apk.length())) {
@@ -706,12 +777,14 @@ public final class AppUpdater {
         } catch (Exception e) {
             DiagLog.log("Update", "创建安装会话失败 " + e);
             abandon(installer, id);
+            if (id >= 0 && sessions(job.app).getInt("id", -1) == id) sessions(job.app).edit().clear().apply();
             MAIN.post(() -> finish(job, "系统未能准备安装，请检查可用空间和安装权限后重试", false));
         }
     }
 
     static void onInstallStatus(Context context, int sessionId, int status, String diagnostic,
                                 Intent confirmation, boolean shizuku) {
+        restoreSession(context);
         InstallJob job = active;
         DiagLog.log("Update", "安装会话 " + sessionId + " status=" + status + " " + diagnostic);
         if (job == null) {
@@ -752,57 +825,90 @@ public final class AppUpdater {
     }
 
     private static void armInstallTimeout(InstallJob job, long delay) {
-        if (job.timeout != null) MAIN.removeCallbacks(job.timeout);
-        job.timeout = () -> {
-            if (active != job) return;
-            if (job.confirmShown) {
-                reconcile(job);
-                if (active == job) armInstallTimeout(job, INSTALL_TIMEOUT_MS);
-            } else {
-                finish(job, "等待系统安装超时，请重新点击安装", true);
-            }
-        };
-        MAIN.postDelayed(job.timeout, delay);
+        scheduleReconcile(job, delay);
     }
 
     private static void scheduleReconcile(InstallJob job, long delay) {
         MAIN.removeCallbacks(job.reconcileTask);
-        MAIN.postDelayed(job.reconcileTask, delay);
+        long age = System.currentTimeMillis() - job.startedAt;
+        long remaining = age < 0 ? 0 : Math.max(0, MAX_SESSION_MS - age);
+        MAIN.postDelayed(job.reconcileTask, Math.min(delay, remaining));
+    }
+
+    private static boolean installedTarget(InstallJob job) {
+        try {
+            PackageInfo installed = installedPackage(job.app, job.packageName(), 0);
+            return installed.getLongVersionCode() >= job.targetVersion
+                    && (!job.shizuku || installed.lastUpdateTime != job.previousInstall);
+        } catch (PackageManager.NameNotFoundException ignored) { return false; }
     }
 
     private static void reconcile(InstallJob job) {
-        if (active != job || !job.confirmShown) return;
+        if (active != job || job.sessionId < 0) return;
+        long age = System.currentTimeMillis() - job.startedAt;
+        boolean expired = age < 0 || age >= MAX_SESSION_MS;
+        boolean found = false;
+        boolean busy = false;
         try {
-            for (PackageInstaller.SessionInfo session : job.app.getPackageManager().getPackageInstaller().getMySessions()) {
-                if (session.getSessionId() == job.sessionId) {
-                    job.sessionMissingSince = -1;
-                    scheduleReconcile(job, session.isActive() ? 2500 : 4000);
-                    return;
+            for (PackageInstaller.SessionInfo info : job.app.getPackageManager().getPackageInstaller().getMySessions()) {
+                if (info.getSessionId() == job.sessionId) {
+                    found = true;
+                    busy = info.isActive();
+                    break;
                 }
             }
-        } catch (RuntimeException e) {
-            DiagLog.log("Update", "无法读取安装会话 " + e);
-            job.sessionMissingSince = -1;
-            scheduleReconcile(job, 4000);
-            return;
-        }
-
-        long now = SystemClock.elapsedRealtime();
-        if (job.sessionMissingSince < 0) job.sessionMissingSince = now;
-        long remaining = SESSION_GRACE_MS - (now - job.sessionMissingSince);
-        if (remaining > 0) {
-            scheduleReconcile(job, remaining);
-            return;
-        }
-        try {
-            PackageInfo installed = installedPackage(job.app, job.packageName(), 0);
-            if (job.shizuku || installed.getLongVersionCode() >= job.version) {
+            if (installedTarget(job)) {
                 job.apk.delete();
                 finish(job, installMessage(job.shizuku, PackageInstaller.STATUS_SUCCESS, ""), false);
                 return;
             }
-        } catch (PackageManager.NameNotFoundException ignored) {}
-        finish(job, "安装已取消，请重新点击安装并在系统弹窗中确认", false);
+        } catch (RuntimeException e) {
+            DiagLog.log("Update", "无法读取安装会话 " + e);
+            if (expired) finish(job, "无法确认安装结果，请在系统安装器中查看后重试", false);
+            else scheduleReconcile(job, 4000);
+            return;
+        }
+        if (found) {
+            job.sessionMissingSince = -1;
+            // Pending confirmation can look inactive. Only the user may cancel it.
+            if (expired) {
+                finish(job, busy ? "系统仍在安装或安全扫描，请等待系统结果后再试"
+                        : "安装仍待处理，请在系统安装器中确认或取消后重试，安装包已保留", false);
+                return;
+            }
+            if (!busy && age >= CONFIRM_TIMEOUT_MS && foreground != null && !job.offeredRecovery) {
+                job.offeredRecovery = true;
+                new android.app.AlertDialog.Builder(foreground)
+                        .setTitle("安装尚未完成")
+                        .setMessage("若正在确认安装或安全扫描，请继续等待。若系统安装页已关闭，可取消本次安装后重试。")
+                        .setNegativeButton("继续等待", null)
+                        .setPositiveButton("取消本次安装", (dialog, which) -> cancelInactive(job)).show();
+            }
+            setStatus(job, busy ? "系统正在安装或安全扫描…" : "请在系统安装器中确认或取消安装");
+            scheduleReconcile(job, busy ? 2500 : 4000);
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (job.sessionMissingSince < 0) job.sessionMissingSince = now;
+        long remaining = SESSION_GRACE_MS - (now - job.sessionMissingSince);
+        if (!expired && remaining > 0) scheduleReconcile(job, remaining);
+        else finish(job, "安装未完成，请重新点击安装并在系统弹窗中确认", false);
+    }
+
+    private static void cancelInactive(InstallJob job) {
+        if (active != job) return;
+        try {
+            PackageInstaller installer = job.app.getPackageManager().getPackageInstaller();
+            PackageInstaller.SessionInfo info = installer.getSessionInfo(job.sessionId);
+            if (info != null && !info.isActive() && !installedTarget(job)) {
+                installer.abandonSession(job.sessionId);
+                finish(job, "已取消安装，安装包已保留，可重新点击安装", false);
+                return;
+            }
+        } catch (RuntimeException e) {
+            DiagLog.log("Update", "取消安装失败 " + e);
+        }
+        reconcile(job);
     }
 
     private static void abandon(PackageInstaller installer, int id) {
@@ -814,7 +920,9 @@ public final class AppUpdater {
 
     private static void finish(InstallJob job, String message, boolean abandonSession) {
         if (active != job) return;
-        if (job.timeout != null) MAIN.removeCallbacks(job.timeout);
+        if (job.sessionId >= 0 && sessions(job.app).getInt("id", -1) == job.sessionId) {
+            sessions(job.app).edit().clear().apply();
+        }
         MAIN.removeCallbacks(job.reconcileTask);
         if (abandonSession) {
             int sessionId = job.sessionId;

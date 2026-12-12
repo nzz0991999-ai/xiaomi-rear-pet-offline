@@ -49,6 +49,15 @@ public final class RearShellHelper {
 
             String mode = args[0];
             String pkg = args[1];
+            if (!"keepalive".equals(mode)) {
+                // Backstop for remote Binder loss, including a blocked stdin handshake.
+                Thread watchdog = new Thread(() -> {
+                    SystemClock.sleep("project".equals(mode) ? 25000 : 12000);
+                    android.os.Process.killProcess(android.os.Process.myPid());
+                }, "RearPetDeadline");
+                watchdog.setDaemon(true);
+                watchdog.start();
+            }
             System.out.println("LOG:start mode=" + mode + " pkg=" + pkg + " uid=" + android.os.Process.myUid());
 
             Class<?> atmClass = Class.forName("android.app.IActivityTaskManager");
@@ -94,6 +103,8 @@ public final class RearShellHelper {
             }
 
             String url = args[3];
+            stageToken = args.length > 4 ? args[4] : "";
+            boolean manual = "project".equals(mode) || "guard_repin_user".equals(mode);
             String result;
             switch (mode) {
                 case "guard_repin":
@@ -111,6 +122,16 @@ public final class RearShellHelper {
                     break;
                 default:
                     result = "FAIL:invalid_args";
+            }
+            if (manual && (result.equals("OK:started_rear") || result.equals("OK:already_on_rear")
+                    || result.equals("OK:refront_silent")) && !rearOn() && queryApp("wake")) {
+                String busy = findYieldBlocker(atm, getRoots, pkg, 1);
+                if (busy != null) result = "OK:yield:" + busy;
+                else {
+                    wakeDisplay(1);
+                    for (int i = 0; i < 8 && !rearOn(); i++) Thread.sleep(100);
+                    if (!rearOn()) result = "FAIL:rear_not_awake";
+                }
             }
             System.out.println(result);
             if (result.startsWith("FAIL:")) System.exit(1);
@@ -209,7 +230,7 @@ public final class RearShellHelper {
      * Persistent shell daemon held while Guard Mode is enabled:
      * 1) Acquires a rear-display-only SCREEN_BRIGHT_WAKE_LOCK on displayId=1 (identical to MRSS RearPowerControl)
      *    so locking Display 0 does NOT automatically blank Display 1.
-     * 2) Listens on stdin for "refront" / "wake" / "pause_lock" / "resume_lock" / "quit" commands with 0% idle CPU.
+     * 2) Listens on stdin for "wake" / "pause_lock" / "resume_lock" / "quit" commands with 0% idle CPU.
      */
     private static void handleKeepAlive(Object atm, Class<?> atmClass, Method getRoots, Method moveRoot,
                                         String pkg, int displayId, boolean cameraPaused) {
@@ -278,25 +299,6 @@ public final class RearShellHelper {
                         }
                     } catch (Throwable ignored) {}
                     System.out.flush();
-                } else if ("refront".equals(cmd)) {
-                    try {
-                        if (cameraPaused) {
-                            System.out.println("LOG:lock_refront_skip=camera_paused");
-                            System.out.flush();
-                            continue;
-                        }
-                        String blocker = findYieldBlocker(atm, getRoots, pkg, displayId);
-                        if (blocker != null) {
-                            System.out.println("LOG:lock_refront_skip=" + blocker);
-                            System.out.flush();
-                            continue;
-                        }
-                        System.out.println(refront(atm, atmClass, getRoots, moveRoot, pkg,
-                                "file:///android_asset/pet.html", false));
-                    } catch (Throwable t) {
-                        System.out.println("LOG:lock_refront_err=" + oneLine(String.valueOf(t.getMessage()), 140));
-                    }
-                    System.out.flush();
                 }
             }
         } catch (Throwable ignored) {
@@ -311,38 +313,54 @@ public final class RearShellHelper {
         }
     }
 
+    private static String stageToken;
+
+    // Dedicated one-shot helper only; keepalive owns its own stdin protocol.
+    private static boolean queryApp(String key) throws java.io.IOException {
+        System.out.println("QUERY:" + key);
+        System.out.flush();
+        return System.in.read() == '1';
+    }
+
+    private static boolean rearOn() throws ReflectiveOperationException {
+        Object info = getDisplayInfo(1);
+        return info != null && info.getClass().getField("state").getInt(info) == Display.STATE_ON;
+    }
+
+    private static boolean safeToFocus(Object atm, Method roots, String pkg, boolean manual) throws Exception {
+        return findYieldBlocker(atm, roots, pkg, 1) == null && queryApp("guard")
+                && (manual || (isRearAwake() && isFrontOffAndLocked()));
+    }
+
     private static String refront(Object atm, Class<?> atmClass, Method getRoots, Method moveRoot,
                                   String pkg, String url, boolean userRequested) throws Exception {
         TaskInfo task = findTask(atm, getRoots, pkg, "RearPetActivity");
         for (int attempt = 0; attempt < 2; attempt++) {
             if (!userRequested && !isRearAwake()) return "OK:defer_rear_off";
-            boolean frontLocked = isFrontOffAndLocked();
             String blocker = findYieldBlocker(atm, getRoots, pkg, 1);
             if (blocker != null) return "OK:yield:" + blocker;
             String placement = checkPlacement(atm, atmClass, task);
             if (placement != null) return placement;
-            if (task.visible) {
-                if (userRequested || frontLocked) wakeDisplay(1);
-                return "OK:already_on_rear";
-            }
-
-            if (userRequested || frontLocked) {
+            if (task.visible) return "OK:already_on_rear";
+            if (!safeToFocus(atm, getRoots, pkg, userRequested)) return "OK:defer";
+            if (userRequested && !rearOn() && queryApp("wake")) {
                 wakeDisplay(1);
                 Thread.sleep(80);
             }
             task = findTask(atm, getRoots, pkg, "RearPetActivity");
             placement = checkPlacement(atm, atmClass, task);
             if (placement != null) return placement;
-            tryMoveTaskToFront(task.rootId);
+            tryMoveTaskToFront(task.rootId, atm, getRoots, pkg, userRequested);
             task = findTask(atm, getRoots, pkg, "RearPetActivity");
             placement = checkPlacement(atm, atmClass, task);
             if (placement != null) return placement;
             try {
-                if (isFrontOffAndLocked()) moveRoot.invoke(atm, task.rootId, 1);
+                if (isFrontOffAndLocked() && safeToFocus(atm, getRoots, pkg, userRequested)) moveRoot.invoke(atm, task.rootId, 1);
             } catch (ReflectiveOperationException ignored) {}
             task = findTask(atm, getRoots, pkg, "RearPetActivity");
             placement = checkPlacement(atm, atmClass, task);
             if (placement != null) return placement;
+            if (!safeToFocus(atm, getRoots, pkg, userRequested)) return "OK:defer";
             trySetFocusedRootTask(atm, atmClass, task.rootId);
             Thread.sleep(220);
             task = findTask(atm, getRoots, pkg, "RearPetActivity");
@@ -374,7 +392,11 @@ public final class RearShellHelper {
         if (existing != null || refront) {
             String placement = checkPlacement(atm, atmClass, existing);
             if (placement != null) return placement;
-            if (!refront || existing.visible) return existing.visible ? "OK:already_on_rear" : "OK:refront_pending";
+            if (existing.visible) return "OK:already_on_rear";
+            if (recreate) {
+                if (!safeToFocus(atm, getRoots, pkg, false)) return "OK:defer";
+                if (!removeStalePet(atm, atmClass, getRoots, pkg, existing)) return "FAIL:remove_stale";
+            } else if (!refront) return "OK:refront_pending";
         }
 
         java.util.ArrayList<String> args = new java.util.ArrayList<>(java.util.Arrays.asList(
@@ -385,11 +407,10 @@ public final class RearShellHelper {
             args.add("--activity-reorder-to-front");
             args.add("--activity-single-top");
         } else if (recreate) {
-            args.add("--activity-new-task");
             args.add("--activity-clear-task");
         }
         if (!"project".equals(mode) && !isFrontOffAndLocked()) return "OK:defer_front_awake";
-        if (mode.startsWith("guard_") && !isRearAwake()) return "OK:defer_rear_off";
+        if (!"project".equals(mode) && !safeToFocus(atm, getRoots, pkg, false)) return "OK:defer";
         String output = runCmd(args.toArray(new String[0]));
         long deadline = SystemClock.uptimeMillis() + 1900;
         boolean onRear = false;
@@ -444,21 +465,25 @@ public final class RearShellHelper {
         boolean success = false;
         try {
             String start = runCmd("am", "start", "-W", "--display", "0", "-n", pkg + "/.RearPetActivity",
-                    "--ez", "manual_stage", "true", "--es", "url", url, "--ei", "target_display", "1");
+                    "--ez", "manual_stage", "true", "--es", "stage_token", stageToken, "--es", "url", url, "--ei", "target_display", "1");
             System.out.println("LOG:manual_stage=" + oneLine(start));
             TaskInfo staged = findTask(atm, getRoots, pkg, "RearPetActivity");
             if (staged == null) return "FAIL:stage_missing";
             if (staged.displayId == 0) {
                 blocker = findYieldBlocker(atm, getRoots, pkg, 1);
                 if (blocker != null) return "OK:yield:" + blocker;
+                int stageId = staged.rootId;
+                if (!ownsFront(atm, atmClass, pkg)) return "FAIL:front_changed";
                 coverFront(atm, atmClass, main.rootId, pkg);
                 long deadline = SystemClock.uptimeMillis() + 2800;
                 boolean sentHome = false;
-                while (staged != null && staged.displayId == 0 && staged.visible
+                while (staged != null && staged.rootId == stageId && staged.displayId == 0
                         && SystemClock.uptimeMillis() < deadline) {
-                    if (!sentHome && SystemClock.uptimeMillis() >= deadline - 1700) {
+                    if (!staged.visible && queryApp("stage")) break;
+                    if (staged.visible && !sentHome && SystemClock.uptimeMillis() >= deadline - 1700) {
                         blocker = findYieldBlocker(atm, getRoots, pkg, 1);
                         if (blocker != null) return "OK:yield:" + blocker;
+                        if (!ownsFront(atm, atmClass, pkg)) return "FAIL:front_changed";
                         runCmd("am", "start", "--display", "0", "-a", "android.intent.action.MAIN",
                                 "-c", "android.intent.category.HOME");
                         sentHome = true;
@@ -467,13 +492,14 @@ public final class RearShellHelper {
                     staged = findTask(atm, getRoots, pkg, "RearPetActivity");
                 }
                 if (staged == null || staged.displayId != 0 || staged.visible) return "FAIL:still_visible_on_front";
-                Thread.sleep(820);
+                if (staged.rootId != stageId || !queryApp("stage")) return "FAIL:stage_not_stopped";
                 TaskInfo ready = findTask(atm, getRoots, pkg, "RearPetActivity");
                 if (ready == null || ready.rootId != staged.rootId || ready.displayId != 0 || ready.visible) {
                     return "FAIL:stage_changed";
                 }
                 blocker = findYieldBlocker(atm, getRoots, pkg, 1);
                 if (blocker != null) return "OK:yield:" + blocker;
+                if (!queryApp("stage")) return "FAIL:stage_resumed";
                 moveRoot.invoke(atm, ready.rootId, 1);
             }
             long deadline = SystemClock.uptimeMillis() + 1900;
@@ -487,7 +513,7 @@ public final class RearShellHelper {
                     }
                     if (!requestedFocus) {
                         trySetFocusedRootTask(atm, atmClass, task.rootId);
-                        wakeDisplay(1);
+                        if (!rearOn() && queryApp("wake")) wakeDisplay(1);
                         requestedFocus = true;
                     }
                 }
@@ -500,6 +526,13 @@ public final class RearShellHelper {
                 if (task != null) tryRemoveTask(atm, atmClass, task.rootId);
             }
         }
+    }
+
+    private static boolean ownsFront(Object atm, Class<?> atmClass, String pkg) throws Exception {
+        Object root = atmClass.getMethod("getFocusedRootTaskInfo").invoke(atm);
+        if (root == null || !isFrontAwake() || root.getClass().getField("displayId").getInt(root) != 0) return false;
+        ComponentName top = (ComponentName) root.getClass().getField("topActivity").get(root);
+        return top != null && pkg.equals(top.getPackageName());
     }
 
     private static void coverFront(Object atm, Class<?> atmClass, int mainRoot, String pkg) {
@@ -562,7 +595,7 @@ public final class RearShellHelper {
         } catch (Throwable ignored) {}
     }
 
-    private static void tryMoveTaskToFront(int taskId) {
+    private static void tryMoveTaskToFront(int taskId, Object manager, Method roots, String pkg, boolean manual) {
         try {
             IBinder amBinder = (IBinder) Class.forName("android.os.ServiceManager")
                     .getMethod("getService", String.class).invoke(null, "activity");
@@ -571,6 +604,7 @@ public final class RearShellHelper {
             if (am != null) {
                 Method m = am.getClass().getMethod("moveTaskToFront",
                         Class.forName("android.app.IApplicationThread"), String.class, int.class, int.class, android.os.Bundle.class);
+                if (!safeToFocus(manager, roots, pkg, manual)) return;
                 m.invoke(am, null, "com.android.shell", taskId, 0, null);
                 return;
             }
@@ -583,6 +617,7 @@ public final class RearShellHelper {
             if (atm != null) {
                 Method m = atm.getClass().getMethod("moveTaskToFront",
                         Class.forName("android.app.IApplicationThread"), String.class, int.class, int.class, android.os.Bundle.class);
+                if (!safeToFocus(manager, roots, pkg, manual)) return;
                 m.invoke(atm, null, "com.android.shell", taskId, 0, null);
             }
         } catch (Throwable ignored) {}
@@ -729,20 +764,21 @@ public final class RearShellHelper {
     }
 
     private static String runCmd(String... cmd) {
-        StringBuilder sb = new StringBuilder();
+        Process p = null;
         try {
-            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    sb.append(line).append('\n');
-                }
+            p = new ProcessBuilder(cmd).start();
+            PipeDrain out = new PipeDrain(p.getInputStream(), null);
+            PipeDrain err = new PipeDrain(p.getErrorStream(), null);
+            int limit = java.util.Arrays.asList(cmd).contains("-W") ? 5000 : 2200;
+            if (!p.waitFor(limit, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                throw new IllegalStateException("command timeout");
             }
-            p.waitFor();
-        } catch (Throwable t) {
-            sb.append("ERR:").append(t.getMessage());
+            return (out.result() + "\n" + err.result()).trim();
+        } catch (java.io.IOException | InterruptedException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            if (p != null && p.isAlive()) p.destroyForcibly();
         }
-        return sb.toString().trim();
     }
 
     private static String oneLine(String s) {
