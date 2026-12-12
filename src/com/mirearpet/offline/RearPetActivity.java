@@ -59,9 +59,7 @@ public class RearPetActivity extends Activity {
     private boolean faceDownTimerPending = false;
     private float lastSensorZ = 0f;
     private int webViewCreatedDisplayId = -1;
-    private boolean createdOnDisplay0 = false;
     private boolean hasEverBeenOnRearDisplay = false;
-    private boolean stoppedOnDisplay0 = false;
     private volatile boolean currentEcoBlack = false;
     private boolean lastJsSuspended = false;
     private static final long FACE_DOWN_SLEEP_DELAY_MS = 5000L;
@@ -128,25 +126,6 @@ public class RearPetActivity extends Activity {
             webView.loadUrl(OFFLINE_URL);
         }
     };
-    private final Runnable autoHideOnDisplay0Runnable = () -> {
-        if (!isFrontFullscreenMode() && !isFinishing() && !hasEverBeenOnRearDisplay && currentDisplayId() == 0) {
-            DiagLog.log("PetAct", "主屏暂存自动退后台 moveTaskToBack(true)，加速释放主屏图层");
-            try {
-                moveTaskToBack(true);
-            } catch (Throwable ignored) {}
-        }
-    };
-    private final Runnable frontStuckWatchdog = () -> {
-        if (!isFrontFullscreenMode() && !isFinishing() && !hasEverBeenOnRearDisplay && currentDisplayId() == 0) {
-            DiagLog.log("PetAct", "主屏暂存超过 5 秒未完成搬运，自动关闭以避免停留正面");
-            try {
-                finishAndRemoveTask();
-            } catch (Throwable ignored) {
-                finish();
-            }
-        }
-    };
-
     protected boolean isFrontFullscreenMode() {
         return false;
     }
@@ -193,6 +172,7 @@ public class RearPetActivity extends Activity {
             act.runOnUiThread(() -> {
                 act.ecoFaceDownEnabled = enabled;
                 act.updateEcoSensorRegistration();
+                act.applyRearLockscreenPolicy(act.currentDisplayId());
                 if (!enabled && act.currentEcoBlack) {
                     act.exitEcoSleep("switch_off");
                 }
@@ -215,7 +195,8 @@ public class RearPetActivity extends Activity {
 
     private void updateEcoSensorRegistration() {
         if (isFrontFullscreenMode()) return;
-        boolean want = hasEverBeenOnRearDisplay && ecoFaceDownEnabled && !isFinishing();
+        boolean want = hasEverBeenOnRearDisplay && ecoFaceDownEnabled && !isFinishing()
+                && !RearGuardService.managesEcoSensor();
         if (want == ecoSensorRegistered) return;
         if (sensorManager == null) {
             sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
@@ -333,8 +314,8 @@ public class RearPetActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (!isFrontFullscreenMode()) {
+            if (rejectWrongDisplay("onCreate")) return;
             rearInstanceRef = new WeakReference<>(this);
-            createdOnDisplay0 = (currentDisplayId() == 0);
             ecoFaceDownEnabled = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean("eco_facedown", true);
             displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
             if (displayManager != null) {
@@ -374,15 +355,14 @@ public class RearPetActivity extends Activity {
     }
 
     private int currentDisplayId() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && getDisplay() != null) {
-            return getDisplay().getDisplayId();
-        }
-        return 0;
+        Display display = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? getDisplay() : getWindowManager().getDefaultDisplay();
+        return display != null ? display.getDisplayId() : Display.INVALID_DISPLAY;
     }
 
     private void applyRearLockscreenPolicy(int dId) {
         if (isFrontFullscreenMode()) return;
-        boolean onRear = (dId != 0);
+        boolean onRear = (dId == 1);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(onRear);
         }
@@ -390,15 +370,13 @@ public class RearPetActivity extends Activity {
             // Keep pet visible on Display 1 even when the front screen locks, and restore full touch input!
             //noinspection deprecation
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
-            if (!currentEcoBlack) {
+            if (!currentEcoBlack || RearGuardService.isRunning) {
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             } else {
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
         } else {
-            // On Display 0 staging: NEVER touch front lockscreen, NEVER keep Display 0 awake,
-            // and NEVER intercept/freeze front touches!
             //noinspection deprecation
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -412,74 +390,30 @@ public class RearPetActivity extends Activity {
         return Math.max(w, h) >= 1600;
     }
 
-    private boolean abortIfBouncedToMainScreen(String where) {
-        if (isFrontFullscreenMode() || !hasEverBeenOnRearDisplay) return false;
-        int dId = currentDisplayId();
-        if (dId == 0 || isMainScreenBounds()) {
-            int w = getResources().getDisplayMetrics().widthPixels;
-            int h = getResources().getDisplayMetrics().heightPixels;
-            DiagLog.log("PetAct", "背屏实例被拉回主屏(" + where + ",d=" + dId + "," + w + "x" + h + ")，立即自毁");
+    private boolean rejectWrongDisplay(String where) {
+        if (isFrontFullscreenMode() || (currentDisplayId() == 1 && !isMainScreenBounds())) return false;
+        DiagLog.log("PetAct", "副屏落点校验失败 " + where + " d=" + currentDisplayId());
+        if (rootLayout != null) {
+            rootLayout.setVisibility(View.GONE);
+            applyRearLockscreenPolicy(Display.DEFAULT_DISPLAY);
             if (webView != null) {
-                try {
-                    rootLayout.removeView(webView);
-                    webView.destroy();
-                } catch (Throwable ignored) {}
+                rootLayout.removeView(webView);
+                webView.destroy();
                 webView = null;
-                webViewCreatedDisplayId = -1;
             }
-            try {
-                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
-            } catch (Throwable ignored) {}
-            try {
-                moveTaskToBack(true);
-            } catch (Throwable ignored) {}
-            try {
-                finishAndRemoveTask();
-            } catch (Throwable ignored) {
-                finish();
-            }
-            return true;
         }
-        return false;
+        RearGuardService.notifyWrongDisplay();
+        finishAndRemoveTask();
+        return true;
     }
 
     private void ensureWebViewReadyIfOnTargetDisplay() {
-        if (abortIfBouncedToMainScreen("ensure")) {
+        if (isFinishing() || rejectWrongDisplay("ensure")) {
             return;
         }
         int dId = currentDisplayId();
         applyRearLockscreenPolicy(dId);
-        if (!isFrontFullscreenMode() && dId == 0) {
-            if (webView != null) {
-                try {
-                    rootLayout.removeView(webView);
-                    webView.destroy();
-                } catch (Throwable ignored) {}
-                webView = null;
-                webViewCreatedDisplayId = -1;
-            }
-            statusOverlay.setText("正在投射到背屏...");
-            statusOverlay.setVisibility(View.VISIBLE);
-            handler.removeCallbacks(frontStuckWatchdog);
-            handler.postDelayed(frontStuckWatchdog, 5000);
-            return;
-        }
-        if (!isFrontFullscreenMode() && dId != 0) {
-            handler.removeCallbacks(autoHideOnDisplay0Runnable);
-            handler.removeCallbacks(frontStuckWatchdog);
-            // HARD SAFETY GATE:
-            // If this Activity was staged on Display 0 and somehow moved to Display 1 WITHOUT ever completing
-            // onStop(d=0), HyperOS SurfaceFlinger can leak a frozen 976x596 WebView on the front screen!
-            // Refuse to create WebView and self-abort cleanly so the user's front screen is NEVER locked up.
-            if (!hasEverBeenOnRearDisplay && createdOnDisplay0 && !stoppedOnDisplay0) {
-                DiagLog.log("PetAct", "安全熔断：抵达背屏 d=" + dId + " 前未完成 onStop(d=0)，自动退出以防止正面卡死！");
-                try {
-                    finishAndRemoveTask();
-                } catch (Throwable ignored) {
-                    finish();
-                }
-                return;
-            }
+        if (!isFrontFullscreenMode()) {
             hasEverBeenOnRearDisplay = true;
             ensureRearLandscapeOrientation(dId);
             updateEcoSensorRegistration();
@@ -662,6 +596,7 @@ public class RearPetActivity extends Activity {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         updateTrackedDisplayId();
+        if (isFinishing() || rejectWrongDisplay("onConfigChanged")) return;
         applyImmersive();
         logLifecycle("onConfigChanged");
         ensureWebViewReadyIfOnTargetDisplay();
@@ -677,22 +612,19 @@ public class RearPetActivity extends Activity {
     protected void onStart() {
         super.onStart();
         logLifecycle("onStart");
-        abortIfBouncedToMainScreen("onStart");
+        if (!isFinishing()) rejectWrongDisplay("onStart");
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (isFinishing() || rejectWrongDisplay("onResume")) return;
         if (!isFrontFullscreenMode()) {
             isVisible = true;
             updateTrackedDisplayId();
         }
         applyImmersive();
         ensureWebViewReadyIfOnTargetDisplay();
-        if (!isFrontFullscreenMode() && !hasEverBeenOnRearDisplay && currentDisplayId() == 0) {
-            handler.removeCallbacks(autoHideOnDisplay0Runnable);
-            handler.postDelayed(autoHideOnDisplay0Runnable, 30);
-        }
         if (webView != null) {
             webView.onResume();
             if (!isFrontFullscreenMode() && currentDisplayId() != 0 && !currentEcoBlack) {
@@ -719,26 +651,14 @@ public class RearPetActivity extends Activity {
     }
 
     @Override
-    protected void onStop() {
-        if (!isFrontFullscreenMode() && currentDisplayId() == 0) {
-            stoppedOnDisplay0 = true;
-            DiagLog.log("PetAct", "onStop(d=0) 已完成，主屏图层已解绑");
-        }
-        logLifecycle("onStop");
-        super.onStop();
-    }
-
-    @Override
     protected void onDestroy() {
         logLifecycle("onDestroy");
-        handler.removeCallbacks(autoHideOnDisplay0Runnable);
-        handler.removeCallbacks(frontStuckWatchdog);
         handler.removeCallbacks(faceDownSleepRunnable);
         if (sensorManager != null && ecoSensorRegistered) {
             try { sensorManager.unregisterListener(ecoAccelListener); } catch (Throwable ignored) {}
             ecoSensorRegistered = false;
         }
-        if (currentEcoBlack) {
+        if (currentEcoBlack && rearInstanceRef.get() == this) {
             currentEcoBlack = false;
             RearGuardService.notifyEcoSleepState(false);
         }
@@ -746,12 +666,11 @@ public class RearPetActivity extends Activity {
             try { displayManager.unregisterDisplayListener(rearDisplayListener); } catch (Throwable ignored) {}
             displayManager = null;
         }
-        if (!isFrontFullscreenMode()) {
+        if (!isFrontFullscreenMode() && rearInstanceRef.get() == this) {
             isVisible = false;
             activeDisplayId = -1;
-            if (rearInstanceRef.get() == this) {
-                rearInstanceRef = new WeakReference<>(null);
-            }
+            rearInstanceRef = new WeakReference<>(null);
+            RearGuardService.notifyRearPetLostTop();
         } else if (frontInstanceRef.get() == this) {
             frontInstanceRef = new WeakReference<>(null);
         }
@@ -767,7 +686,7 @@ public class RearPetActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
-            if (abortIfBouncedToMainScreen("focus")) return;
+            if (isFinishing() || rejectWrongDisplay("focus")) return;
             applyImmersive();
             if (!isFrontFullscreenMode() && currentDisplayId() != 0 && !currentEcoBlack) {
                 lastJsSuspended = false;

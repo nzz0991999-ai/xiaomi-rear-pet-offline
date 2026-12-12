@@ -1,12 +1,9 @@
 package com.mirearpet.offline;
 
-import android.app.ActivityOptions;
 import android.content.Context;
-import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.hardware.display.DisplayManager;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -55,11 +52,12 @@ public final class ShizukuBridge {
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService EXEC = Executors.newSingleThreadExecutor();
+    private static final ExecutorService BINDER_EXEC = Executors.newSingleThreadExecutor();
+    private static final java.util.concurrent.atomic.AtomicBoolean BINDER_REQUEST = new java.util.concurrent.atomic.AtomicBoolean();
     private static final ExecutorService DAEMON_EXEC = Executors.newSingleThreadExecutor();
     private static final List<Listener> LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile IRemoteProcess keepAliveProc;
     private static volatile java.io.OutputStream keepAliveStdin;
-    private static volatile long lastKeepAliveRespawnAt = 0L;
     private static volatile boolean projectionInFlight = false;
 
     public static boolean isProjectionInFlight() {
@@ -162,17 +160,14 @@ public final class ShizukuBridge {
     public static synchronized void onBinderReceived(Context ctx, IBinder binder) {
         initContext(ctx);
         if (binder == null || !binder.pingBinder()) return;
+        if (rawBinder == binder) return;
+        permissionGranted = false;
         rawBinder = binder;
         service = IShizukuService.Stub.asInterface(binder);
         lastError = "";
 
         try {
-            binder.linkToDeath(() -> {
-                rawBinder = null;
-                service = null;
-                permissionGranted = false;
-                notifyListeners();
-            }, 0);
+            binder.linkToDeath(() -> onBinderDeath(binder), 0);
         } catch (Throwable ignored) {}
 
         // Perform Shizuku v13 handshake (fallback to v11)
@@ -203,6 +198,29 @@ public final class ShizukuBridge {
         }
 
         notifyListeners();
+    }
+
+    private static synchronized void onBinderDeath(IBinder binder) {
+        if (rawBinder != binder) return;
+        rawBinder = null;
+        service = null;
+        permissionGranted = false;
+        serverVersion = -1;
+        serverUid = -1;
+        stopRearKeepAlive();
+        notifyListeners();
+    }
+
+    public static void requestBinderAsync(Context context) {
+        Context app = context.getApplicationContext();
+        if (!BINDER_REQUEST.compareAndSet(false, true)) return;
+        BINDER_EXEC.execute(() -> {
+            try {
+                requestBinderFromManager(app);
+            } finally {
+                BINDER_REQUEST.set(false);
+            }
+        });
     }
 
     /**
@@ -425,105 +443,70 @@ public final class ShizukuBridge {
         void onComplete(boolean ok, String detail);
     }
 
-    /**
-     * Launches RearPetActivity directly onto Xiaomi's rear display (displayId) via Shizuku,
-     * with automatic fallback to ActivityOptions.setLaunchDisplayId.
-     */
     public static void launchOnRearDisplay(Context ctx, String url, int displayId, LaunchCallback cb) {
-        if (projectionInFlight) {
-            postCallback(cb, false, "正在投射到背屏，请稍候...");
+        if (displayId != 1) {
+            postCallback(cb, false, "未检测到妙享背屏");
             return;
         }
-        final Context app = ctx.getApplicationContext();
+        if (projectionInFlight) {
+            postCallback(cb, false, "正在投射到背屏，请稍候");
+            return;
+        }
+        Context app = ctx.getApplicationContext();
         projectionInFlight = true;
         EXEC.execute(() -> {
             try {
-                if (!isBinderAlive()) {
-                    requestBinderFromManager(app);
-                }
-                if (isBinderAlive() && isPermissionGranted()) {
-                    String apkPath = app.getApplicationInfo().sourceDir;
-                    if (RearPetActivity.hasRearInstance()) {
-                        DiagLog.log("Bridge", "检测到已有背屏实例，自动先安全撤回再重新投射");
-                        String[] wdCmd = new String[]{
-                                "sh", "-c",
-                                "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.offline.RearShellHelper withdraw \"$2\"",
-                                "_",
-                                apkPath,
-                                app.getPackageName()
-                        };
-                        ShellResult wdRes = runShellSync(wdCmd);
-                        DiagLog.log("Helper", "auto-withdraw exit=" + wdRes.exitCode + "\n" + wdRes.output);
-                        RearPetActivity.finishRearInstanceIfRunning();
-                        try { Thread.sleep(550); } catch (InterruptedException ignored) {}
-                    }
-                    // Capture Xiaomi's native SubScreenLauncher upright rotation right before projecting!
-                    captureOfficialRearRotation(app, displayId);
-
-                    String[] helperCmd = new String[]{
-                            "sh", "-c",
-                            "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.offline.RearShellHelper project \"$2\" \"$3\" \"$4\"",
-                            "_",
-                            apkPath,
-                            app.getPackageName(),
-                            String.valueOf(displayId),
-                            url
-                    };
-                    DiagLog.log("Bridge", "launchOnRearDisplay start displayId=" + displayId + " url=" + url);
-                    ShellResult helperRes = runShellSync(helperCmd);
-                    DiagLog.log("Helper", "exit=" + helperRes.exitCode + "\n" + helperRes.output);
-                    if (helperRes.ok && helperRes.output.contains("OK:")) {
-                        RearGuardService.notifyFreshProjection();
-                        postCallback(cb, true, "已成功投送到妙享背屏 (displayId=" + displayId + ")，翻到背面看看吧！");
-                        return;
-                    }
-                    String diag = helperRes.output == null ? "" : helperRes.output.trim();
-                    if (diag.contains("FAIL:still_visible_on_front")) {
-                        postCallback(cb, false, "系统阻止了主屏切换，请重试一次或开启本应用「后台弹出界面」权限");
-                    } else {
-                        postCallback(cb, false, "背屏投射未成功（" + (diag.isEmpty() ? "请重试" : diag) + "）");
-                    }
+                if (!isBinderAlive()) requestBinderFromManager(app);
+                if (!isPermissionGranted()) {
+                    postCallback(cb, false, "请先启动并授权 Shizuku，再点击「一键投到妙享背屏」");
                     return;
                 }
-
-                postCallback(cb, false, "请先启动并授权 Shizuku，再点击「一键投到妙享背屏」");
+                captureOfficialRearRotation(app, displayId);
+                ShellResult result = runRearHelper(app, "project", url);
+                DiagLog.log("Helper", "投屏 exit=" + result.exitCode + " " + result.output);
+                if (confirmedOnRear(result.output)) {
+                    RearGuardService.notifyFreshProjection();
+                    postCallback(cb, true, "已投送到妙享背屏，翻到背面查看");
+                } else if (result.output.contains("OK:yield:")) {
+                    postCallback(cb, false, "相机或通话正在使用屏幕，结束后再试");
+                } else {
+                    postCallback(cb, false, "系统未能在背屏打开桌宠，请确认妙享背屏已启用后重试");
+                }
             } finally {
                 projectionInFlight = false;
             }
         });
     }
 
-    /**
-     * Silent background guard restore:
-     * Calls RearShellHelper's `guard_repin` mode which yields immediately to Camera / protected UIs,
-     * prefers in-place Display-1 refront without touching Display 0, and never pops MainActivity over user apps.
-     */
-    public static void guardRepinOnRearDisplay(Context ctx, String url, int displayId, LaunchCallback cb) {
-        final Context app = ctx.getApplicationContext();
+    static boolean confirmedOnRear(String output) {
+        return output.contains("OK:already_on_rear") || output.contains("OK:refront_silent")
+                || output.contains("OK:started_rear");
+    }
+
+    static void repairRearDisplay(RearGuardService guard, String mode, LaunchCallback cb) {
+        Context app = guard.getApplicationContext();
         EXEC.execute(() -> {
-            if (!isBinderAlive()) {
-                requestBinderFromManager(app);
+            if (projectionInFlight || !guard.canRunRecovery(mode)) {
+                postCallback(cb, false, "OK:defer");
+                return;
             }
-            if (!isBinderAlive() || !isPermissionGranted()) {
+            if (!isPermissionGranted()) {
                 postCallback(cb, false, "Shizuku 未授权或未连接");
                 return;
             }
-            String apkPath = app.getApplicationInfo().sourceDir;
-            String[] helperCmd = new String[]{
-                    "sh", "-c",
-                    "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.offline.RearShellHelper guard_repin \"$2\" \"$3\" \"$4\"",
-                    "_",
-                    apkPath,
-                    app.getPackageName(),
-                    String.valueOf(displayId),
-                    url
-            };
-            ShellResult res = runShellSync(helperCmd);
-            String out = res.output == null ? "" : res.output.trim();
-            if (!out.contains("OK:already_on_rear")) {
-                DiagLog.log("Guard", "guard_repin exit=" + res.exitCode + " " + out);
+            ShellResult result = runRearHelper(app, mode, RearPetActivity.OFFLINE_URL);
+            if (!result.output.contains("OK:already_on_rear")) {
+                DiagLog.log("Guard", mode + " exit=" + result.exitCode + " " + result.output);
             }
-            postCallback(cb, res.ok && out.contains("OK:"), out);
+            postCallback(cb, confirmedOnRear(result.output), result.output);
+        });
+    }
+
+    private static ShellResult runRearHelper(Context app, String mode, String url) {
+        return runShellSync(new String[]{
+                "sh", "-c",
+                "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.offline.RearShellHelper \"$2\" \"$3\" 1 \"$4\"",
+                "_", app.getApplicationInfo().sourceDir, mode, app.getPackageName(), url
         });
     }
 
@@ -559,14 +542,17 @@ public final class ShizukuBridge {
      * Starts a persistent privileged shell daemon that holds a Display-1-only SCREEN_BRIGHT_WAKE_LOCK
      * and responds instantly to "refront" / "wake" commands when the front screen locks.
      */
-    public static void startRearKeepAlive(Context ctx, int displayId) {
-        final Context app = ctx.getApplicationContext();
-        DAEMON_EXEC.execute(() -> startRearKeepAliveInternal(app, displayId));
+    public static void ensureRearKeepAlive(RearGuardService guard) {
+        DAEMON_EXEC.execute(() -> {
+            if (keepAliveStdin == null && guard.canRunRecovery("guard_repin")) {
+                startRearKeepAliveInternal(guard.getApplicationContext(), 1);
+            }
+        });
     }
 
     private static void startRearKeepAliveInternal(Context app, int displayId) {
         stopRearKeepAliveInternal();
-        if (app == null) return;
+        if (app == null || displayId != 1 || !RearGuardService.isRunning) return;
         if (!isBinderAlive()) requestBinderFromManager(app);
         IShizukuService s = service;
         if (s == null || !isBinderAlive() || !isPermissionGranted()) {
@@ -577,11 +563,12 @@ public final class ShizukuBridge {
             String apkPath = app.getApplicationInfo().sourceDir;
             String[] cmd = new String[]{
                     "sh", "-c",
-                    "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.offline.RearShellHelper keepalive \"$2\" \"$3\"",
+                    "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.offline.RearShellHelper keepalive \"$2\" \"$3\" \"$4\"",
                     "_",
                     apkPath,
                     app.getPackageName(),
-                    String.valueOf(displayId)
+                    String.valueOf(displayId),
+                    String.valueOf(RearGuardService.isCameraBusy())
             };
             final IRemoteProcess proc = s.newProcess(cmd, null, null);
             if (proc == null) return;
@@ -621,39 +608,13 @@ public final class ShizukuBridge {
     public static void sendKeepAliveCommand(String cmd) {
         DAEMON_EXEC.execute(() -> {
             java.io.OutputStream os = keepAliveStdin;
-            if (os == null) {
-                // Self-heal if Guard Service is active and the daemon exited unexpectedly
-                if (RearGuardService.isRunning && !"quit".equals(cmd)) {
-                    long now = System.currentTimeMillis();
-                    if ((now - lastKeepAliveRespawnAt) >= 3000L && appContext != null) {
-                        lastKeepAliveRespawnAt = now;
-                        DiagLog.log("KeepAlive", "检测到守护进程断开，自动拉起并重发指令(" + cmd + ")");
-                        startRearKeepAliveInternal(appContext, RearGuardService.getGuardDisplayId());
-                        os = keepAliveStdin;
-                    }
-                }
-                if (os == null) return;
-            }
+            if (os == null) return;
             try {
                 os.write((cmd + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 os.flush();
-            } catch (Throwable t) {
-                DiagLog.log("KeepAlive", "发送指令失败(" + cmd + "): " + t.getMessage());
+            } catch (Exception e) {
+                DiagLog.log("KeepAlive", "发送指令失败(" + cmd + "): " + e.getMessage());
                 stopRearKeepAliveInternal();
-                if (RearGuardService.isRunning && !"quit".equals(cmd) && appContext != null) {
-                    long now = System.currentTimeMillis();
-                    if ((now - lastKeepAliveRespawnAt) >= 3000L) {
-                        lastKeepAliveRespawnAt = now;
-                        startRearKeepAliveInternal(appContext, RearGuardService.getGuardDisplayId());
-                        java.io.OutputStream retryOs = keepAliveStdin;
-                        if (retryOs != null) {
-                            try {
-                                retryOs.write((cmd + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                                retryOs.flush();
-                            } catch (Throwable ignored) {}
-                        }
-                    }
-                }
             }
         });
     }
@@ -703,10 +664,6 @@ public final class ShizukuBridge {
         });
     }
 
-    /**
-     * Safely withdraws RearPetActivity from Display 1 back to Display 0 BEFORE finishing it,
-     * so Xiaomi's rear launcher restores cleanly and subsequent re-projections never freeze Display 0.
-     */
     public static void withdrawFromRearDisplay(Context ctx, LaunchCallback cb) {
         final Context app = ctx.getApplicationContext();
         EXEC.execute(() -> {
@@ -714,7 +671,8 @@ public final class ShizukuBridge {
             if (!isBinderAlive()) {
                 requestBinderFromManager(app);
             }
-            if (isBinderAlive() && isPermissionGranted()) {
+            boolean removed = false;
+            if (isPermissionGranted()) {
                 String apkPath = app.getApplicationInfo().sourceDir;
                 String[] helperCmd = new String[]{
                         "sh", "-c",
@@ -724,32 +682,19 @@ public final class ShizukuBridge {
                         app.getPackageName()
                 };
                 ShellResult res = runShellSync(helperCmd);
+                removed = res.ok && res.output.contains("OK:withdrawn");
                 DiagLog.log("Helper", "withdraw exit=" + res.exitCode + "\n" + res.output);
             }
+            boolean taskRemoved = removed;
             MAIN.post(() -> {
+                boolean hasLocalInstance = RearPetActivity.hasRearInstance();
                 RearPetActivity.finishRearInstanceIfRunning();
                 if (cb != null) {
-                    cb.onComplete(true, "已安全撤回并关闭背屏桌宠");
+                    boolean ok = taskRemoved || hasLocalInstance;
+                    cb.onComplete(ok, ok ? "已关闭背屏桌宠" : "无法确认背屏已关闭，请检查背屏或重新激活 Shizuku");
                 }
             });
         });
-    }
-
-    private static boolean tryStandardDisplayLaunch(Context ctx, String url, int displayId) {
-        try {
-            Intent intent = new Intent(ctx, RearPetActivity.class);
-            intent.putExtra("url", url);
-            intent.putExtra("rear_mode", true);
-            intent.putExtra("target_display", displayId);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ActivityOptions opts = ActivityOptions.makeBasic();
-                opts.setLaunchDisplayId(displayId);
-                ctx.startActivity(intent, opts.toBundle());
-                return true;
-            }
-        } catch (Throwable ignored) {}
-        return false;
     }
 
     private static void postCallback(LaunchCallback cb, boolean ok, String detail) {

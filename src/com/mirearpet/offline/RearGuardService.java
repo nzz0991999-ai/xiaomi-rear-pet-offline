@@ -10,281 +10,192 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.hardware.camera2.CameraManager;
 import android.hardware.display.DisplayManager;
-import android.os.Build;
+import android.media.AudioManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.view.Display;
 
 import java.util.HashSet;
 import java.util.Set;
 
-/**
- * Lightweight, event-driven foreground guard service for Offline Rear Screen Pet.
- * - Recovers Xiaomi default rear theme immediately even while front screen is locked.
- * - Stops polling completely when Display 1 is OFF or in back-face-down eco sleep.
- * - Coordinates Shizuku Display-1 wakelock release/resume with RearPetActivity's accelerometer eco sleep.
- */
-public class RearGuardService extends Service {
+public class RearGuardService extends Service implements ShizukuBridge.Listener {
     public static final String ACTION_START = "com.mirearpet.offline.GUARD_START";
     public static final String ACTION_STOP = "com.mirearpet.offline.GUARD_STOP";
     public static final String ACTION_REPIN_NOW = "com.mirearpet.offline.GUARD_REPIN_NOW";
     public static final String ACTION_UPDATE_CONFIG = "com.mirearpet.offline.GUARD_UPDATE_CONFIG";
-    public static volatile boolean isRunning = false;
-    private static volatile RearGuardService activeInstance = null;
+    public static volatile boolean isRunning;
+    private static volatile RearGuardService activeInstance;
 
     private static final String CHANNEL_ID = "mi_rear_pet_offline_guard";
     private static final int NOTIF_ID = 8766;
+    private static final long RECOVERY_COOLDOWN_MS = 30_000;
+    private static final long WATCHDOG_MS = 30_000;
+    private static final int MAX_DIRECT_ATTEMPTS = 2;
+
+    private enum Status { ACTIVE, WAITING, DISCONNECTED, UNAUTHORIZED, PAUSED }
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Set<String> activeCameraIds = new HashSet<>();
     private DisplayManager displayManager;
     private CameraManager cameraManager;
-    private final Set<String> activeCameraIds = new HashSet<>();
-    private volatile boolean cameraGuardPaused = false;
-    private volatile boolean ecoFaceDownEnabled = true;
-    private volatile boolean ecoSleeping = false;
-    private volatile boolean keepAliveLockPaused = false;
-    private volatile boolean repinInFlight = false;
-    private int guardDisplayId = 1;
-    private long lastRepinAt = 0L;
-    private long lastQuickRefrontAt = 0L;
-    private long nextAllowedRepinAt = 0L;
+    private SensorManager sensorManager;
+    private AudioManager audioManager;
+    private boolean sensorRegistered;
+    private volatile boolean cameraBusy = true;
+    private boolean ecoEnabled;
+    private boolean ecoSleeping;
+    private boolean flat;
+    private long lastMotionSample = -1;
+    private int frontState = Display.STATE_UNKNOWN;
+    private int rearState = Display.STATE_UNKNOWN;
+    private boolean connected;
+    private boolean repairInFlight;
+    private int directAttempts;
+    private boolean recreateAttempted;
+    private volatile boolean wrongDisplay;
+    private boolean lostTask;
+    private long nextRecoveryAt;
+    private long nextReconnectAt;
+    private long nextRepinAt;
+    private Status status = Status.WAITING;
 
     public static boolean isCameraBusy() {
-        RearGuardService svc = activeInstance;
-        return svc != null && (svc.cameraGuardPaused || !svc.activeCameraIds.isEmpty());
+        RearGuardService guard = activeInstance;
+        return guard != null && guard.cameraBusy;
+    }
+
+    public static boolean managesEcoSensor() {
+        RearGuardService guard = activeInstance;
+        return guard != null && guard.sensorRegistered;
     }
 
     public static void notifyRearPetLostTop() {
-        RearGuardService svc = activeInstance;
-        if (svc != null && isRunning) {
-            svc.scheduleQuickRefrontAfterPause();
-        }
+        RearGuardService guard = activeInstance;
+        if (guard != null) guard.scheduleCheck(230);
     }
 
     public static void notifyEcoSleepState(boolean sleeping) {
-        RearGuardService svc = activeInstance;
-        if (svc != null && isRunning) {
-            svc.handler.post(() -> svc.handleEcoSleepStateChanged(sleeping));
+        RearGuardService guard = activeInstance;
+        if (guard != null && isRunning) guard.updateEcoState(sleeping);
+    }
+
+    public static void notifyWrongDisplay() {
+        RearGuardService guard = activeInstance;
+        if (guard != null && isRunning) {
+            guard.wrongDisplay = true;
+            guard.setStatus(Status.PAUSED);
         }
     }
 
     public static void notifyFreshProjection() {
-        RearGuardService svc = activeInstance;
-        if (svc != null && isRunning) {
-            svc.handler.post(() -> {
-                if (svc.ecoSleeping) {
-                    svc.ecoSleeping = false;
-                    svc.syncKeepAliveLock();
-                }
-                svc.scheduleCheckLoop(2500);
-            });
-        }
+        RearGuardService guard = activeInstance;
+        if (guard == null || !isRunning) return;
+        guard.handler.post(() -> {
+            guard.markRecovered();
+            guard.setEcoSleeping(false);
+        });
     }
 
-    public static int getGuardDisplayId() {
-        RearGuardService svc = activeInstance;
-        return svc != null ? svc.guardDisplayId : 1;
-    }
-
-    private void handleEcoSleepStateChanged(boolean sleeping) {
-        if (!isRunning || ecoSleeping == sleeping) return;
-        ecoSleeping = sleeping;
-        if (sleeping) {
-            // Pause periodic polling while pure-black eco sleeping, but KEEP Display-1 wakelock active
-            // so HyperOS never times out Display 1 back to Xiaomi's default SubScreenLauncher wallpaper!
-            handler.removeCallbacks(checkLoop);
-        } else {
-            if (cameraGuardPaused || !activeCameraIds.isEmpty()) return;
-            // Guaranteed instant wake & default-theme recovery if anything took top while on desk
-            if (RearPetActivity.hasRearInstance() && ShizukuBridge.isPermissionGranted()) {
-                if (!RearPetActivity.isVisible || !ShizukuBridge.isDisplayAwake(this, guardDisplayId)) {
-                    handler.postDelayed(() -> {
-                        if (isRunning && !cameraGuardPaused && activeCameraIds.isEmpty()) {
-                            ShizukuBridge.sendKeepAliveCommand("refront");
-                        }
-                    }, 80);
-                    handler.postDelayed(() -> {
-                        if (isRunning && !cameraGuardPaused && activeCameraIds.isEmpty()) {
-                            ShizukuBridge.sendKeepAliveCommand("refront");
-                        }
-                    }, 480);
-                }
-            } else {
-                handler.postDelayed(() -> {
-                    if (isRunning) {
-                        maybeRepin(false);
-                    }
-                }, 400);
-            }
-            scheduleCheckLoop(1800);
-        }
-    }
-
-    private void syncKeepAliveLock() {
-        // ONLY release Display-1 wakelock for Camera; NEVER release for eco-sleep so HyperOS never kicks us off Display 1!
-        boolean shouldPause = cameraGuardPaused || !activeCameraIds.isEmpty();
-        if (shouldPause == keepAliveLockPaused) return;
-        keepAliveLockPaused = shouldPause;
-        ShizukuBridge.sendKeepAliveCommand(shouldPause ? "pause_lock" : "resume_lock");
-    }
-
-    private void scheduleCheckLoop(long delayMs) {
-        handler.removeCallbacks(checkLoop);
-        if (isRunning && !ecoSleeping && !cameraGuardPaused && activeCameraIds.isEmpty()) {
-            handler.postDelayed(checkLoop, delayMs);
-        }
-    }
-
-    private void scheduleQuickRefrontAfterPause() {
-        handler.postDelayed(() -> tryQuickRefrontIfRearAwake("pet_paused_220ms"), 220);
-        handler.postDelayed(() -> tryQuickRefrontIfRearAwake("pet_paused_620ms"), 620);
-    }
-
-    private void tryQuickRefrontIfRearAwake(String reason) {
-        if (!isRunning || cameraGuardPaused || !activeCameraIds.isEmpty()) return;
-        if (ShizukuBridge.isProjectionInFlight()) return;
-        if (RearPetActivity.isVisible && RearPetActivity.activeDisplayId == guardDisplayId) return;
-        if (!RearPetActivity.hasRearInstance()) return;
-        if (!ShizukuBridge.isDisplayAwake(this, guardDisplayId)) return;
-        if (!ShizukuBridge.isPermissionGranted()) return;
-        long now = System.currentTimeMillis();
-        if ((now - lastQuickRefrontAt) < 450) return;
-        lastQuickRefrontAt = now;
-        DiagLog.log("Guard", "切回系统主题(" + reason + ")，原位拉回桌宠");
-        ShizukuBridge.sendKeepAliveCommand("refront");
-    }
-
-    private final Runnable checkLoop = new Runnable() {
+    private final Runnable check = () -> checkGuard(false);
+    private final Runnable watchdog = new Runnable() {
         @Override
         public void run() {
-            if (!isRunning || ecoSleeping || cameraGuardPaused || !activeCameraIds.isEmpty()) return;
-            if (!ShizukuBridge.isDisplayAwake(RearGuardService.this, guardDisplayId)) {
-                return;
-            }
-            maybeRepin(false);
-            long nextDelay = (RearPetActivity.isVisible && RearPetActivity.activeDisplayId == guardDisplayId)
-                    ? 12000L
-                    : 2500L;
-            handler.postDelayed(this, nextDelay);
+            if (!isRunning) return;
+            verifyEcoState(false);
+            checkGuard(false);
+            handler.postDelayed(this, WATCHDOG_MS);
         }
     };
+    private final Runnable fallAsleep = () -> {
+        if (isRunning && ecoEnabled && flat && !cameraBusy && RearPetActivity.hasRearInstance()) {
+            setEcoSleeping(true);
+        }
+    };
+    private final SensorEventListener motion = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            float x = Math.abs(event.values[0]);
+            float y = Math.abs(event.values[1]);
+            float z = event.values[2];
+            lastMotionSample = SystemClock.elapsedRealtime();
+            if (z < 7.8f || x > 3.8f || y > 3.8f) {
+                flat = false;
+                handler.removeCallbacks(fallAsleep);
+                setEcoSleeping(false);
+            } else if (!flat && z > 8.4f && x < 3.4f && y < 3.4f) {
+                flat = true;
+                handler.postDelayed(fallAsleep, 5000);
+            }
+        }
 
-    private final Runnable displayChangedRepinRunnable = () -> {
-        if (!isRunning || cameraGuardPaused || !activeCameraIds.isEmpty()) return;
-        maybeRepin(false);
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {}
     };
 
-    private final Runnable cameraResumeRunnable = () -> {
-        if (!isRunning || !activeCameraIds.isEmpty()) return;
-        cameraGuardPaused = false;
-        DiagLog.log("Guard", "相机已关闭，恢复背屏守护");
-        syncKeepAliveLock();
-        if (ecoSleeping) return;
-        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-        if (km != null && km.isKeyguardLocked()) {
-            if (RearPetActivity.hasRearInstance() && ShizukuBridge.isPermissionGranted()) {
-                handler.postDelayed(() -> {
-                    if (isRunning && !ecoSleeping && !cameraGuardPaused && activeCameraIds.isEmpty()) {
-                        ShizukuBridge.sendKeepAliveCommand("refront");
-                    }
-                }, 250);
-            }
-        } else {
-            handler.postDelayed(() -> {
-                if (isRunning && !ecoSleeping) {
-                    maybeRepin(false);
-                }
-            }, 350);
-        }
-        scheduleCheckLoop(2000);
+    private final Runnable cameraAvailable = () -> {
+        if (!activeCameraIds.isEmpty() || !cameraBusy) return;
+        cameraBusy = false;
+        ShizukuBridge.sendKeepAliveCommand("resume_lock");
+        checkGuard(false);
+        if (flat && ecoEnabled) scheduleEcoSleep();
     };
 
     private final CameraManager.AvailabilityCallback cameraCallback = new CameraManager.AvailabilityCallback() {
         @Override
         public void onCameraUnavailable(String cameraId) {
-            boolean wasActive = !activeCameraIds.isEmpty();
             activeCameraIds.add(cameraId);
-            handler.removeCallbacks(cameraResumeRunnable);
-            handler.removeCallbacks(displayChangedRepinRunnable);
-            handler.removeCallbacks(checkLoop);
-            cameraGuardPaused = true;
-            if (!wasActive) {
-                DiagLog.log("Guard", "相机开启(id=" + cameraId + ")，暂停守护");
-                syncKeepAliveLock();
-            }
+            handler.removeCallbacks(cameraAvailable);
+            if (!cameraBusy) ShizukuBridge.sendKeepAliveCommand("pause_lock");
+            cameraBusy = true;
         }
 
         @Override
         public void onCameraAvailable(String cameraId) {
-            boolean removed = activeCameraIds.remove(cameraId);
-            if (removed && activeCameraIds.isEmpty() && cameraGuardPaused) {
-                handler.removeCallbacks(cameraResumeRunnable);
-                handler.postDelayed(cameraResumeRunnable, 1500);
+            activeCameraIds.remove(cameraId);
+            if (activeCameraIds.isEmpty()) {
+                handler.removeCallbacks(cameraAvailable);
+                handler.postDelayed(cameraAvailable, 1500);
             }
         }
     };
 
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override
-        public void onDisplayAdded(int displayId) {
-            if (displayId == guardDisplayId && !ecoSleeping && !cameraGuardPaused && activeCameraIds.isEmpty()) {
-                handler.removeCallbacks(displayChangedRepinRunnable);
-                handler.postDelayed(displayChangedRepinRunnable, 220);
-                scheduleCheckLoop(1500);
-            }
-        }
+        public void onDisplayAdded(int id) { onDisplayChanged(id); }
 
         @Override
-        public void onDisplayRemoved(int displayId) {}
+        public void onDisplayRemoved(int id) { onDisplayChanged(id); }
 
         @Override
-        public void onDisplayChanged(int displayId) {
-            if (displayId != guardDisplayId) return;
-            if (cameraGuardPaused || !activeCameraIds.isEmpty()) return;
-            if (ShizukuBridge.isDisplayAwake(RearGuardService.this, guardDisplayId)) {
-                handler.removeCallbacks(displayChangedRepinRunnable);
-                handler.postDelayed(displayChangedRepinRunnable, 220);
-                if (!ecoSleeping) {
-                    scheduleCheckLoop(1500);
-                }
+        public void onDisplayChanged(int id) {
+            if (id != 0 && id != 1) return;
+            int state = ShizukuBridge.getDisplayState(RearGuardService.this, id);
+            if (id == 0) {
+                if (state == frontState) return;
+                frontState = state;
             } else {
-                handler.removeCallbacks(displayChangedRepinRunnable);
-                handler.removeCallbacks(checkLoop);
+                if (state == rearState) return;
+                rearState = state;
             }
+            verifyEcoState(true);
+            scheduleCheck(240);
         }
     };
 
     private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            String act = intent != null ? intent.getAction() : "";
-            if (Intent.ACTION_SCREEN_OFF.equals(act)) {
-                if (ecoSleeping || cameraGuardPaused || !activeCameraIds.isEmpty()) return;
-                if (RearPetActivity.hasRearInstance() && ShizukuBridge.isPermissionGranted()) {
-                    handler.postDelayed(() -> {
-                        if (isRunning && !ecoSleeping && !cameraGuardPaused && activeCameraIds.isEmpty()) {
-                            ShizukuBridge.sendKeepAliveCommand("refront");
-                        }
-                    }, 150);
-                    handler.postDelayed(() -> {
-                        if (isRunning && !ecoSleeping && !cameraGuardPaused && activeCameraIds.isEmpty()) {
-                            ShizukuBridge.sendKeepAliveCommand("refront");
-                        }
-                    }, 500);
-                }
-                return;
-            }
-            if (Intent.ACTION_USER_PRESENT.equals(act)) {
-                if (ecoSleeping || cameraGuardPaused || !activeCameraIds.isEmpty()) return;
-                handler.postDelayed(() -> {
-                    if (isRunning && !ecoSleeping) {
-                        maybeRepin(false);
-                        scheduleCheckLoop(2500);
-                    }
-                }, 450);
-            }
+            String action = intent.getAction();
+            verifyEcoState(Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action));
+            scheduleCheck(250);
         }
     };
 
@@ -292,177 +203,335 @@ public class RearGuardService extends Service {
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
-        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
-        if (displayManager != null) {
-            displayManager.registerDisplayListener(displayListener, handler);
+        ShizukuBridge.initContext(this);
+        ShizukuBridge.addListener(this);
+        if (!ShizukuBridge.isBinderAlive()) {
+            nextReconnectAt = SystemClock.elapsedRealtime() + 5000;
+            ShizukuBridge.requestBinderAsync(this);
         }
-        try {
-            cameraManager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
-            if (cameraManager != null) {
+
+        sensorManager = getSystemService(SensorManager.class);
+        displayManager = getSystemService(DisplayManager.class);
+        audioManager = getSystemService(AudioManager.class);
+        frontState = ShizukuBridge.getDisplayState(this, 0);
+        rearState = ShizukuBridge.getDisplayState(this, 1);
+        if (displayManager != null) displayManager.registerDisplayListener(displayListener, handler);
+        cameraManager = getSystemService(CameraManager.class);
+        if (cameraManager != null) {
+            try {
                 cameraManager.registerAvailabilityCallback(cameraCallback, handler);
+                handler.postDelayed(cameraAvailable, 1500);
+            } catch (RuntimeException e) {
+                DiagLog.log("Guard", "无法监听相机状态 " + e);
             }
-        } catch (Throwable t) {
-            DiagLog.log("Guard", "注册相机监听失败: " + t.getMessage());
         }
-        IntentFilter f = new IntentFilter();
-        f.addAction(Intent.ACTION_SCREEN_ON);
-        f.addAction(Intent.ACTION_SCREEN_OFF);
-        f.addAction(Intent.ACTION_USER_PRESENT);
-        registerReceiver(screenReceiver, f);
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(screenReceiver, filter);
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent != null ? intent.getAction() : ACTION_START;
+        String action = intent == null ? ACTION_START : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            isRunning = false;
-            ecoSleeping = false;
-            keepAliveLockPaused = false;
-            ShizukuBridge.stopRearKeepAlive();
-            stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
-
-        boolean prefEco = getSharedPreferences(RearPetActivity.PREFS_NAME, MODE_PRIVATE)
+        boolean preferred = getSharedPreferences(RearPetActivity.PREFS_NAME, MODE_PRIVATE)
                 .getBoolean("eco_facedown", true);
-        if (ACTION_UPDATE_CONFIG.equals(action)) {
-            ecoFaceDownEnabled = intent != null ? intent.getBooleanExtra("eco_facedown", prefEco) : prefEco;
-            if (!isRunning) return START_NOT_STICKY;
-            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) {
-                nm.notify(NOTIF_ID, buildNotification());
-            }
-            return START_STICKY;
+        ecoEnabled = intent == null ? preferred : intent.getBooleanExtra("eco_facedown", preferred);
+        if (!isRunning) {
+            isRunning = true;
+            startForeground(NOTIF_ID, buildNotification());
+            handler.postDelayed(watchdog, WATCHDOG_MS);
         }
-
-        if (intent != null) {
-            guardDisplayId = intent.getIntExtra("display_id", guardDisplayId);
-            ecoFaceDownEnabled = intent.getBooleanExtra("eco_facedown", prefEco);
-        } else {
-            guardDisplayId = getSharedPreferences(RearPetActivity.PREFS_NAME, MODE_PRIVATE)
-                    .getInt("display_id", 1);
-            ecoFaceDownEnabled = prefEco;
-        }
-
-        boolean wasRunning = isRunning;
-        isRunning = true;
-        ecoSleeping = false;
-        RearPetActivity.setEcoBlackIfRunning(false);
-        startForeground(NOTIF_ID, buildNotification());
-        if (!wasRunning || !ACTION_REPIN_NOW.equals(action)) {
-            keepAliveLockPaused = false;
-            ShizukuBridge.startRearKeepAlive(this, guardDisplayId);
-            syncKeepAliveLock();
-        }
-
+        configureEcoSensor();
         if (ACTION_REPIN_NOW.equals(action)) {
-            maybeRepin(true);
-            scheduleCheckLoop(2500);
+            wrongDisplay = false;
+            directAttempts = 0;
+            recreateAttempted = false;
+            nextRecoveryAt = 0;
+            nextRepinAt = 0;
+            setEcoSleeping(false);
+            checkGuard(true);
         } else {
-            scheduleCheckLoop(2500);
+            updateNotification();
+            scheduleCheck(1500);
         }
         return START_STICKY;
     }
 
-    private void maybeRepin(boolean force) {
-        if (cameraGuardPaused || !activeCameraIds.isEmpty()) return;
-        if (repinInFlight || ShizukuBridge.isProjectionInFlight()) return;
-        if (!force && RearPetActivity.isVisible && RearPetActivity.activeDisplayId == guardDisplayId) return;
-        if (!force && !ShizukuBridge.isDisplayAwake(this, guardDisplayId)) return;
-        if (!ShizukuBridge.isPermissionGranted()) return;
+    private void configureEcoSensor() {
+        if (sensorManager != null && ecoEnabled && !sensorRegistered) {
+            Sensor sensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER, true);
+            if (sensor == null) sensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+            if (sensor != null) {
+                sensorRegistered = sensorManager.registerListener(motion, sensor, 200_000, handler);
+            }
+        } else if (!ecoEnabled && sensorRegistered) {
+            sensorManager.unregisterListener(motion);
+            sensorRegistered = false;
+        }
+        RearPetActivity.setEcoFaceDownEnabled(ecoEnabled);
+        if (!ecoEnabled) {
+            flat = false;
+            handler.removeCallbacks(fallAsleep);
+            setEcoSleeping(false);
+        }
+    }
 
-        // Explicit user tap on notification "立即拉回背屏": if RearPetActivity was killed, safely re-project it.
-        if (force && !RearPetActivity.hasRearInstance()) {
-            ShizukuBridge.launchOnRearDisplay(this, RearPetActivity.OFFLINE_URL, guardDisplayId, null);
+    private void scheduleEcoSleep() {
+        handler.removeCallbacks(fallAsleep);
+        handler.postDelayed(fallAsleep, 5000);
+    }
+
+    private void verifyEcoState(boolean changed) {
+        boolean stale = lastMotionSample < 0 || SystemClock.elapsedRealtime() - lastMotionSample > 1500;
+        if (!RearPetActivity.hasRearInstance() || (changed && stale)) {
+            flat = false;
+            handler.removeCallbacks(fallAsleep);
+            setEcoSleeping(false);
+        }
+    }
+
+    private void setEcoSleeping(boolean sleeping) {
+        if (ecoSleeping == sleeping) return;
+        updateEcoState(sleeping);
+        RearPetActivity.setEcoBlackIfRunning(sleeping);
+    }
+
+    private void updateEcoState(boolean sleeping) {
+        ecoSleeping = sleeping;
+        if (!sleeping) scheduleCheck(150);
+    }
+
+    private void scheduleCheck(long delay) {
+        handler.removeCallbacks(check);
+        if (isRunning) handler.postDelayed(check, delay);
+    }
+
+    @Override
+    public void onShizukuStateChanged() {
+        if (isRunning) checkGuard(false);
+    }
+
+    private boolean ensureConnected() {
+        boolean wasConnected = connected;
+        connected = ShizukuBridge.isPermissionGranted();
+        if (connected) {
+            nextReconnectAt = 0;
+            if (!wasConnected) {
+                nextRepinAt = 0;
+                if (status == Status.DISCONNECTED || status == Status.UNAUTHORIZED) setStatus(Status.WAITING);
+            }
+            return true;
+        }
+
+        boolean alive = ShizukuBridge.isBinderAlive();
+        setStatus(alive ? Status.UNAUTHORIZED : Status.DISCONNECTED);
+        long now = SystemClock.elapsedRealtime();
+        if (now >= nextReconnectAt) {
+            nextReconnectAt = now + 5000;
+            ShizukuBridge.requestBinderAsync(this);
+        }
+        scheduleCheck(Math.max(250, nextReconnectAt - now));
+        return false;
+    }
+
+    private boolean frontOffAndLocked() {
+        KeyguardManager keyguard = getSystemService(KeyguardManager.class);
+        return ShizukuBridge.getDisplayState(this, 0) == Display.STATE_OFF
+                && keyguard != null && keyguard.isKeyguardLocked();
+    }
+
+    boolean canRunRecovery(String mode) {
+        if (activeInstance != this || !isRunning || wrongDisplay || cameraBusy) return false;
+        if (audioManager != null) {
+            int audioMode = audioManager.getMode();
+            if (audioMode == AudioManager.MODE_RINGTONE || audioMode == AudioManager.MODE_IN_CALL
+                    || audioMode == AudioManager.MODE_IN_COMMUNICATION) return false;
+        }
+        return !"guard_recreate".equals(mode) || frontOffAndLocked();
+    }
+
+    private void checkGuard(boolean forced) {
+        if (!isRunning || !ensureConnected()) return;
+        if (wrongDisplay) {
+            setStatus(Status.PAUSED);
+            return;
+        }
+        if (!canRunRecovery("guard_repin")) {
+            if (forced || lostTask || !RearPetActivity.hasRearInstance()) setStatus(Status.PAUSED);
+            return;
+        }
+        ShizukuBridge.ensureRearKeepAlive(this);
+        if (repairInFlight || ShizukuBridge.isProjectionInFlight()) {
+            scheduleCheck(1500);
             return;
         }
 
-        // Automatic background guard NEVER cold-launches or moves RearPetActivity onto Display 0!
-        if (!RearPetActivity.hasRearInstance()) {
+        long now = SystemClock.elapsedRealtime();
+        if ((lostTask || !RearPetActivity.hasRearInstance())
+                && !(RearPetActivity.isVisible && RearPetActivity.activeDisplayId == 1)) {
+            recoverMissingTask(now);
             return;
         }
-
-        // Works EVEN WHILE THE FRONT SCREEN IS LOCKED (strictly in-place on Display 1)
-        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-        boolean keyguardLocked = (km != null && km.isKeyguardLocked());
-        if (keyguardLocked) {
-            tryQuickRefrontIfRearAwake("keyguard_locked");
+        if (!forced && RearPetActivity.isVisible && ShizukuBridge.isDisplayAwake(this, 1)) {
+            if (status != Status.ACTIVE || lostTask) markRecovered();
             return;
         }
-
-        if (!force && RearPetActivity.activeDisplayId == guardDisplayId) {
-            tryQuickRefrontIfRearAwake("unlocked_fast");
+        if (!forced && now < nextRepinAt) {
+            scheduleCheck(nextRepinAt - now);
+            return;
         }
+        nextRepinAt = now + 3500;
+        runRepair("guard_repin");
+    }
 
-        long now = System.currentTimeMillis();
-        if (!force && (now - lastRepinAt) < 3500) return;
-        if (!force && now < nextAllowedRepinAt) return;
+    private void recoverMissingTask(long now) {
+        lostTask = true;
+        boolean canRecreate = !recreateAttempted && frontOffAndLocked();
+        if (now < nextRecoveryAt) {
+            setStatus(Status.PAUSED);
+            if (directAttempts < MAX_DIRECT_ATTEMPTS || canRecreate) scheduleCheck(nextRecoveryAt - now);
+            return;
+        }
+        if (directAttempts == 0 || (directAttempts < MAX_DIRECT_ATTEMPTS && !canRecreate)) {
+            directAttempts++;
+            nextRecoveryAt = now + RECOVERY_COOLDOWN_MS;
+            runRepair("guard_start");
+        } else if (canRecreate) {
+            recreateAttempted = true;
+            nextRecoveryAt = now + RECOVERY_COOLDOWN_MS;
+            runRepair("guard_recreate");
+        } else {
+            setStatus(Status.PAUSED);
+        }
+    }
 
-        lastRepinAt = now;
-        repinInFlight = true;
-        ShizukuBridge.guardRepinOnRearDisplay(this, RearPetActivity.OFFLINE_URL, guardDisplayId, (ok, detail) -> {
-            repinInFlight = false;
-            if (!ok || (detail != null && (detail.contains("OK:yield:")
-                    || detail.contains("OK:refront_pending:")
-                    || detail.contains("OK:no_rear_task")))) {
-                nextAllowedRepinAt = System.currentTimeMillis() + 8000L;
+    private void runRepair(String mode) {
+        repairInFlight = true;
+        ShizukuBridge.repairRearDisplay(this, mode, (ok, output) -> {
+            repairInFlight = false;
+            if (activeInstance != this || !isRunning || !ensureConnected()) return;
+            if (wrongDisplay || output.contains("FAIL:wrong_display:")) {
+                notifyWrongDisplay();
+            } else if (ok) {
+                markRecovered();
+            } else if (output.contains("OK:yield:") || output.contains("OK:defer")) {
+                if (lostTask) setStatus(Status.PAUSED);
+                if ("guard_recreate".equals(mode)) recreateAttempted = false;
+                if ("guard_start".equals(mode)) directAttempts--;
+            } else if ("guard_repin".equals(mode) && output.contains("OK:no_rear_task")) {
+                lostTask = true;
+                checkGuard(false);
+            } else {
+                if (output.contains("OK:refront_pending")) lostTask = false;
+                setStatus(Status.PAUSED);
+                long next = lostTask ? nextRecoveryAt : nextRepinAt;
+                if (!lostTask || directAttempts < MAX_DIRECT_ATTEMPTS || !recreateAttempted) {
+                    scheduleCheck(Math.max(1500, next - SystemClock.elapsedRealtime()));
+                }
             }
         });
     }
 
+    private void markRecovered() {
+        wrongDisplay = false;
+        lostTask = false;
+        directAttempts = 0;
+        recreateAttempted = false;
+        nextRecoveryAt = 0;
+        setStatus(Status.ACTIVE);
+        if (flat && ecoEnabled) scheduleEcoSleep();
+    }
+
+    private void setStatus(Status value) {
+        if (status == value) return;
+        status = value;
+        updateNotification();
+    }
+
+    private void updateNotification() {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager != null && isRunning) manager.notify(NOTIF_ID, buildNotification());
+    }
+
     private Notification buildNotification() {
-        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
-            NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID, "背屏桌宠守护", NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("保持背屏桌宠后台常驻，息屏或切走后自动拉回");
-            nm.createNotificationChannel(ch);
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "背屏桌宠守护", NotificationManager.IMPORTANCE_LOW);
+        manager.createNotificationChannel(channel);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent open = PendingIntent.getActivity(this, 11, new Intent(this, MainActivity.class), flags);
+        PendingIntent restore = PendingIntent.getService(this, 12,
+                new Intent(this, RearGuardService.class).setAction(ACTION_REPIN_NOW), flags);
+        PendingIntent stop = PendingIntent.getService(this, 13,
+                new Intent(this, RearGuardService.class).setAction(ACTION_STOP), flags);
+        Intent shizuku = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
+        PendingIntent activate = shizuku == null ? open : PendingIntent.getActivity(this, 14, shizuku, flags);
+
+        String title = "背屏桌宠守护中";
+        String subtitle = ecoEnabled ? "贴桌时自动黑屏省电" : "息屏与切走后自动恢复";
+        PendingIntent click = open;
+        String action = "立即拉回背屏";
+        PendingIntent primary = restore;
+        switch (status) {
+            case WAITING:
+                title = "正在检查背屏桌宠";
+                break;
+            case PAUSED:
+                title = "背屏桌宠已暂停";
+                subtitle = "点此一键恢复";
+                click = restore;
+                break;
+            case DISCONNECTED:
+                title = "Shizuku 已断开";
+                subtitle = "点此重新激活";
+                action = "打开 Shizuku";
+                primary = activate;
+                click = activate;
+                break;
+            case UNAUTHORIZED:
+                title = "Shizuku 等待授权";
+                subtitle = "打开桌宠并授权 Shizuku";
+                action = "打开桌宠";
+                primary = open;
+                break;
+            default:
+                break;
         }
-
-        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
-        PendingIntent openApp = PendingIntent.getActivity(
-                this, 11, new Intent(this, MainActivity.class), piFlags);
-        PendingIntent repinIntent = PendingIntent.getService(
-                this, 12, new Intent(this, RearGuardService.class).setAction(ACTION_REPIN_NOW), piFlags);
-        PendingIntent stopIntent = PendingIntent.getService(
-                this, 13, new Intent(this, RearGuardService.class).setAction(ACTION_STOP), piFlags);
-
-        Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                ? new Notification.Builder(this, CHANNEL_ID)
-                : new Notification.Builder(this);
-
-        String subtitle = ecoFaceDownEnabled
-                ? "息屏防切走 · 贴桌自动黑屏省电"
-                : "息屏与切走后自动恢复大眼睛";
-
-        return b.setContentTitle("背屏桌宠守护中")
-                .setContentText(subtitle)
-                .setSmallIcon(R.drawable.ic_launcher)
-                .setOngoing(true)
-                .setContentIntent(openApp)
-                .addAction(new Notification.Action.Builder(null, "立即拉回背屏", repinIntent).build())
-                .addAction(new Notification.Action.Builder(null, "停止守护", stopIntent).build())
-                .build();
+        return new Notification.Builder(this, CHANNEL_ID).setContentTitle(title).setContentText(subtitle)
+                .setSmallIcon(R.drawable.ic_launcher).setOngoing(true).setContentIntent(click)
+                .addAction(new Notification.Action.Builder(null, action, primary).build())
+                .addAction(new Notification.Action.Builder(null, "停止守护", stop).build()).build();
     }
 
     @Override
     public void onDestroy() {
-        if (activeInstance == this) {
-            activeInstance = null;
-        }
         isRunning = false;
-        ecoSleeping = false;
-        keepAliveLockPaused = false;
+        activeInstance = null;
+        ShizukuBridge.removeListener(this);
         ShizukuBridge.stopRearKeepAlive();
         handler.removeCallbacksAndMessages(null);
+        if (sensorRegistered) sensorManager.unregisterListener(motion);
+        sensorRegistered = false;
+        RearPetActivity.setEcoFaceDownEnabled(ecoEnabled);
         if (cameraManager != null) {
-            try { cameraManager.unregisterAvailabilityCallback(cameraCallback); } catch (Throwable ignored) {}
+            try {
+                cameraManager.unregisterAvailabilityCallback(cameraCallback);
+            } catch (RuntimeException e) {
+                DiagLog.log("Guard", "无法取消相机监听 " + e);
+            }
         }
-        try { unregisterReceiver(screenReceiver); } catch (Throwable ignored) {}
-        if (displayManager != null) {
-            try { displayManager.unregisterDisplayListener(displayListener); } catch (Throwable ignored) {}
-        }
+        if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
+        unregisterReceiver(screenReceiver);
+        stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }
 
