@@ -59,6 +59,8 @@ public class RearPetActivity extends Activity {
     private boolean faceDownTimerPending = false;
     private float lastSensorZ = 0f;
     private int webViewCreatedDisplayId = -1;
+    private boolean manualStaging;
+    private boolean stoppedOnFront;
     private boolean hasEverBeenOnRearDisplay = false;
     private volatile boolean currentEcoBlack = false;
     private boolean lastJsSuspended = false;
@@ -119,6 +121,9 @@ public class RearPetActivity extends Activity {
                 setJsSuspended(off);
             }
         }
+    };
+    private final Runnable stagingTimeout = () -> {
+        if (manualStaging && !hasEverBeenOnRearDisplay && !isFinishing()) finishAndRemoveTask();
     };
     private final Runnable retryRunnable = () -> {
         if (webView != null && !isFinishing()) {
@@ -314,7 +319,13 @@ public class RearPetActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (!isFrontFullscreenMode()) {
-            if (rejectWrongDisplay("onCreate")) return;
+            manualStaging = currentDisplayId() == Display.DEFAULT_DISPLAY
+                    && getIntent().getBooleanExtra("manual_stage", false);
+            if (manualStaging) {
+                applyRearLockscreenPolicy(Display.DEFAULT_DISPLAY);
+                getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+                handler.postDelayed(stagingTimeout, 12_000);
+            } else if (rejectWrongDisplay("onCreate")) return;
             rearInstanceRef = new WeakReference<>(this);
             ecoFaceDownEnabled = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean("eco_facedown", true);
             displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
@@ -326,7 +337,7 @@ public class RearPetActivity extends Activity {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
 
-        getWindow().getDecorView().setBackgroundColor(Color.BLACK);
+        if (!isFrontStaging()) getWindow().getDecorView().setBackgroundColor(Color.BLACK);
 
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(Color.BLACK);
@@ -347,9 +358,10 @@ public class RearPetActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
         ));
+        if (isFrontStaging()) rootLayout.setVisibility(View.INVISIBLE);
         setContentView(rootLayout);
 
-        applyImmersive();
+        if (!isFrontStaging()) applyImmersive();
         logLifecycle("onCreate");
         ensureWebViewReadyIfOnTargetDisplay();
     }
@@ -390,30 +402,51 @@ public class RearPetActivity extends Activity {
         return Math.max(w, h) >= 1600;
     }
 
+    private boolean isFrontStaging() {
+        return manualStaging && !hasEverBeenOnRearDisplay && currentDisplayId() == Display.DEFAULT_DISPLAY;
+    }
+
     private boolean rejectWrongDisplay(String where) {
-        if (isFrontFullscreenMode() || (currentDisplayId() == 1 && !isMainScreenBounds())) return false;
+        if (isFrontFullscreenMode() || isFrontStaging()) return false;
+        boolean rear = currentDisplayId() == 1 && !isMainScreenBounds();
+        if (rear && (!manualStaging || stoppedOnFront)) return false;
         DiagLog.log("PetAct", "副屏落点校验失败 " + where + " d=" + currentDisplayId());
+        applyRearLockscreenPolicy(Display.DEFAULT_DISPLAY);
         if (rootLayout != null) {
             rootLayout.setVisibility(View.GONE);
-            applyRearLockscreenPolicy(Display.DEFAULT_DISPLAY);
             if (webView != null) {
                 rootLayout.removeView(webView);
                 webView.destroy();
                 webView = null;
             }
         }
-        RearGuardService.notifyWrongDisplay();
+        try {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        } catch (RuntimeException e) {
+            DiagLog.log("PetAct", "无法重置投屏方向 " + e);
+        }
+        try {
+            moveTaskToBack(true);
+        } catch (RuntimeException e) {
+            DiagLog.log("PetAct", "无法将异常投屏移到后台 " + e);
+        }
+        if (!manualStaging) RearGuardService.notifyWrongDisplay();
         finishAndRemoveTask();
         return true;
     }
 
     private void ensureWebViewReadyIfOnTargetDisplay() {
-        if (isFinishing() || rejectWrongDisplay("ensure")) {
-            return;
-        }
+        if (isFinishing() || rejectWrongDisplay("ensure") || isFrontStaging()) return;
         int dId = currentDisplayId();
         applyRearLockscreenPolicy(dId);
         if (!isFrontFullscreenMode()) {
+            handler.removeCallbacks(stagingTimeout);
+            if (manualStaging) {
+                getWindow().setBackgroundDrawableResource(android.R.color.black);
+                rootLayout.setVisibility(View.VISIBLE);
+                applyImmersive();
+            }
+            manualStaging = false;
             hasEverBeenOnRearDisplay = true;
             ensureRearLandscapeOrientation(dId);
             updateEcoSensorRegistration();
@@ -596,7 +629,7 @@ public class RearPetActivity extends Activity {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         updateTrackedDisplayId();
-        if (isFinishing() || rejectWrongDisplay("onConfigChanged")) return;
+        if (isFinishing() || rejectWrongDisplay("onConfigChanged") || isFrontStaging()) return;
         applyImmersive();
         logLifecycle("onConfigChanged");
         ensureWebViewReadyIfOnTargetDisplay();
@@ -619,6 +652,10 @@ public class RearPetActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (isFinishing() || rejectWrongDisplay("onResume")) return;
+        if (isFrontStaging()) {
+            stoppedOnFront = false;
+            return;
+        }
         if (!isFrontFullscreenMode()) {
             isVisible = true;
             updateTrackedDisplayId();
@@ -651,8 +688,15 @@ public class RearPetActivity extends Activity {
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        if (isFrontStaging()) stoppedOnFront = true;
+    }
+
+    @Override
     protected void onDestroy() {
         logLifecycle("onDestroy");
+        handler.removeCallbacks(stagingTimeout);
         handler.removeCallbacks(faceDownSleepRunnable);
         if (sensorManager != null && ecoSensorRegistered) {
             try { sensorManager.unregisterListener(ecoAccelListener); } catch (Throwable ignored) {}
@@ -686,7 +730,7 @@ public class RearPetActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
-            if (isFinishing() || rejectWrongDisplay("focus")) return;
+            if (isFinishing() || rejectWrongDisplay("focus") || isFrontStaging()) return;
             applyImmersive();
             if (!isFrontFullscreenMode() && currentDisplayId() != 0 && !currentEcoBlack) {
                 lastJsSuspended = false;

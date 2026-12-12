@@ -39,6 +39,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     private static final long RECOVERY_COOLDOWN_MS = 30_000;
     private static final long WATCHDOG_MS = 30_000;
     private static final int MAX_DIRECT_ATTEMPTS = 2;
+    private static final int MAX_REPIN_ATTEMPTS = 3;
 
     private enum Status { ACTIVE, WAITING, DISCONNECTED, UNAUTHORIZED, PAUSED }
 
@@ -50,6 +51,8 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     private AudioManager audioManager;
     private boolean sensorRegistered;
     private volatile boolean cameraBusy = true;
+    private boolean probingCamera = true;
+    private boolean pendingManualRepin;
     private boolean ecoEnabled;
     private boolean ecoSleeping;
     private boolean flat;
@@ -65,6 +68,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     private long nextRecoveryAt;
     private long nextReconnectAt;
     private long nextRepinAt;
+    private int failedRepins;
     private Status status = Status.WAITING;
 
     public static boolean isCameraBusy() {
@@ -141,10 +145,11 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     };
 
     private final Runnable cameraAvailable = () -> {
+        probingCamera = false;
         if (!activeCameraIds.isEmpty() || !cameraBusy) return;
         cameraBusy = false;
         ShizukuBridge.sendKeepAliveCommand("resume_lock");
-        checkGuard(false);
+        checkGuard(pendingManualRepin);
         if (flat && ecoEnabled) scheduleEcoSleep();
     };
 
@@ -185,7 +190,8 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
                 if (state == rearState) return;
                 rearState = state;
             }
-            verifyEcoState(true);
+            if (id == 1 && state == Display.STATE_ON) resetRepinAttempts();
+            if (state == Display.STATE_ON) verifyEcoState(true);
             scheduleCheck(240);
         }
     };
@@ -194,7 +200,9 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         @Override
         public void onReceive(Context context, Intent intent) {
             String action = intent.getAction();
-            verifyEcoState(Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action));
+            if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
+                verifyEcoState(true);
+            }
             scheduleCheck(250);
         }
     };
@@ -222,8 +230,13 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
                 cameraManager.registerAvailabilityCallback(cameraCallback, handler);
                 handler.postDelayed(cameraAvailable, 1500);
             } catch (RuntimeException e) {
+                probingCamera = false;
+                cameraBusy = false;
                 DiagLog.log("Guard", "无法监听相机状态 " + e);
             }
+        } else {
+            probingCamera = false;
+            cameraBusy = false;
         }
         IntentFilter filter = new IntentFilter();
         filter.addAction(Intent.ACTION_SCREEN_ON);
@@ -257,7 +270,8 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             directAttempts = 0;
             recreateAttempted = false;
             nextRecoveryAt = 0;
-            nextRepinAt = 0;
+            resetRepinAttempts();
+            pendingManualRepin = true;
             setEcoSleeping(false);
             checkGuard(true);
         } else {
@@ -269,10 +283,9 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
 
     private void configureEcoSensor() {
         if (sensorManager != null && ecoEnabled && !sensorRegistered) {
-            Sensor sensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER, true);
-            if (sensor == null) sensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+            Sensor sensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER, false);
             if (sensor != null) {
-                sensorRegistered = sensorManager.registerListener(motion, sensor, 200_000, handler);
+                sensorRegistered = sensorManager.registerListener(motion, sensor, 500_000, handler);
             }
         } else if (!ecoEnabled && sensorRegistered) {
             sensorManager.unregisterListener(motion);
@@ -357,17 +370,25 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             if (audioMode == AudioManager.MODE_RINGTONE || audioMode == AudioManager.MODE_IN_CALL
                     || audioMode == AudioManager.MODE_IN_COMMUNICATION) return false;
         }
-        return !"guard_recreate".equals(mode) || frontOffAndLocked();
+        if ("guard_repin_user".equals(mode)) return true;
+        if (!ShizukuBridge.isDisplayAwake(this, 1)) return false;
+        return "guard_repin".equals(mode) || frontOffAndLocked();
     }
 
     private void checkGuard(boolean forced) {
         if (!isRunning || !ensureConnected()) return;
+        if (pendingManualRepin && probingCamera) return;
         if (wrongDisplay) {
             setStatus(Status.PAUSED);
             return;
         }
-        if (!canRunRecovery("guard_repin")) {
-            if (forced || lostTask || !RearPetActivity.hasRearInstance()) setStatus(Status.PAUSED);
+        if (!canRunRecovery("guard_repin_user")) {
+            if (forced || pendingManualRepin || lostTask || !RearPetActivity.hasRearInstance()) setStatus(Status.PAUSED);
+            return;
+        }
+        forced |= pendingManualRepin;
+        if (!forced && !ShizukuBridge.isDisplayAwake(this, 1)) {
+            if (lostTask || !RearPetActivity.hasRearInstance()) setStatus(Status.PAUSED);
             return;
         }
         ShizukuBridge.ensureRearKeepAlive(this);
@@ -375,6 +396,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             scheduleCheck(1500);
             return;
         }
+        pendingManualRepin = false;
 
         long now = SystemClock.elapsedRealtime();
         if ((lostTask || !RearPetActivity.hasRearInstance())
@@ -386,17 +408,25 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             if (status != Status.ACTIVE || lostTask) markRecovered();
             return;
         }
+        if (!forced && failedRepins >= MAX_REPIN_ATTEMPTS) {
+            setStatus(Status.PAUSED);
+            return;
+        }
         if (!forced && now < nextRepinAt) {
             scheduleCheck(nextRepinAt - now);
             return;
         }
         nextRepinAt = now + 3500;
-        runRepair("guard_repin");
+        runRepair(forced ? "guard_repin_user" : "guard_repin");
     }
 
     private void recoverMissingTask(long now) {
         lostTask = true;
-        boolean canRecreate = !recreateAttempted && frontOffAndLocked();
+        if (!frontOffAndLocked()) {
+            setStatus(Status.PAUSED);
+            return;
+        }
+        boolean canRecreate = !recreateAttempted;
         if (now < nextRecoveryAt) {
             setStatus(Status.PAUSED);
             if (directAttempts < MAX_DIRECT_ATTEMPTS || canRecreate) scheduleCheck(nextRecoveryAt - now);
@@ -416,6 +446,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     }
 
     private void runRepair(String mode) {
+        boolean repin = mode.startsWith("guard_repin");
         repairInFlight = true;
         ShizukuBridge.repairRearDisplay(this, mode, (ok, output) -> {
             repairInFlight = false;
@@ -427,22 +458,36 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             } else if (output.contains("OK:yield:") || output.contains("OK:defer")) {
                 if (lostTask) setStatus(Status.PAUSED);
                 if ("guard_recreate".equals(mode)) recreateAttempted = false;
-                if ("guard_start".equals(mode)) directAttempts--;
-            } else if ("guard_repin".equals(mode) && output.contains("OK:no_rear_task")) {
+                if ("guard_start".equals(mode)) directAttempts = Math.max(0, directAttempts - 1);
+                if ("guard_repin_user".equals(mode) && output.equals("OK:defer")) pendingManualRepin = true;
+            } else if (repin && output.contains("OK:no_rear_task")) {
                 lostTask = true;
                 checkGuard(false);
+            } else if (repin) {
+                failedRepins++;
+                setStatus(Status.PAUSED);
+                if (failedRepins < MAX_REPIN_ATTEMPTS) {
+                    long delay = 3500L << failedRepins;
+                    nextRepinAt = SystemClock.elapsedRealtime() + delay;
+                    scheduleCheck(delay);
+                }
             } else {
                 if (output.contains("OK:refront_pending")) lostTask = false;
                 setStatus(Status.PAUSED);
-                long next = lostTask ? nextRecoveryAt : nextRepinAt;
                 if (!lostTask || directAttempts < MAX_DIRECT_ATTEMPTS || !recreateAttempted) {
-                    scheduleCheck(Math.max(1500, next - SystemClock.elapsedRealtime()));
+                    scheduleCheck(Math.max(1500, nextRecoveryAt - SystemClock.elapsedRealtime()));
                 }
             }
         });
     }
 
+    private void resetRepinAttempts() {
+        failedRepins = 0;
+        nextRepinAt = 0;
+    }
+
     private void markRecovered() {
+        resetRepinAttempts();
         wrongDisplay = false;
         lostTask = false;
         directAttempts = 0;
@@ -487,8 +532,15 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
                 break;
             case PAUSED:
                 title = "背屏桌宠已暂停";
-                subtitle = "点此一键恢复";
-                click = restore;
+                if (wrongDisplay || lostTask || !RearPetActivity.hasRearInstance()) {
+                    subtitle = "打开桌宠，点「一键投到妙享背屏」";
+                    click = open;
+                    primary = open;
+                    action = "打开桌宠";
+                } else {
+                    subtitle = "点此一键恢复";
+                    click = restore;
+                }
                 break;
             case DISCONNECTED:
                 title = "Shizuku 已断开";

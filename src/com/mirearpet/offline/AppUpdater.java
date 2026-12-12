@@ -1,6 +1,5 @@
 package com.mirearpet.offline;
 
-import android.app.Activity;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
@@ -30,6 +29,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.Locale;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -37,6 +38,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 
 public final class AppUpdater {
     private static final String REPO = "nzz0991999-ai/xiaomi-rear-pet-offline";
@@ -57,6 +60,9 @@ public final class AppUpdater {
     private static final long HEAD_START_MS = 1200;
     private static final long SOURCE_DEADLINE_MS = 12000;
     private static final long INSTALL_TIMEOUT_MS = 60000;
+    private static final long CONFIRM_TIMEOUT_MS = 120000;
+    private static final long SESSION_GRACE_MS = 1800;
+    private static final int DOWNLOAD_TIMEOUT_MS = 90000;
     static final int REQ_INSTALL_PERMISSION = 1041;
     static final int REQ_INSTALL_CONFIRM = 1042;
 
@@ -64,7 +70,9 @@ public final class AppUpdater {
     private static final ExecutorService AUTO = Executors.newSingleThreadExecutor();
     private static final ExecutorService MANUAL = Executors.newSingleThreadExecutor();
     private static final ExecutorService NETWORK = Executors.newCachedThreadPool();
+    private static final ScheduledExecutorService DEADLINES = Executors.newSingleThreadScheduledExecutor();
     private static boolean checkingManually;
+    private static boolean checkingAutomatically;
     private static long lastAutoCheck;
     private static InstallJob active;
     private static MainActivity foreground;
@@ -108,6 +116,10 @@ public final class AppUpdater {
             this.prefix = prefix;
             this.url = url;
         }
+
+        String upstreamUrl() {
+            return url.substring(prefix.length());
+        }
     }
 
     private interface Transfer<T> {
@@ -116,7 +128,7 @@ public final class AppUpdater {
 
     private static final class Attempt<T> {
         final Source source;
-        final long deadline = SystemClock.elapsedRealtime() + SOURCE_DEADLINE_MS;
+        final long deadline;
         volatile boolean cancelled;
         volatile HttpURLConnection connection;
         Future<?> future;
@@ -124,8 +136,9 @@ public final class AppUpdater {
         Exception error;
         long completedAt;
 
-        Attempt(Source source) {
+        Attempt(Source source, long overallDeadline) {
             this.source = source;
+            deadline = Math.min(overallDeadline, SystemClock.elapsedRealtime() + SOURCE_DEADLINE_MS);
         }
 
         int timeout(int ceiling) throws IOException {
@@ -136,7 +149,6 @@ public final class AppUpdater {
 
         synchronized void complete(T result, Exception failure, BlockingQueue<Attempt<T>> completed) {
             if (cancelled) {
-                if (result instanceof File) ((File) result).delete();
                 return;
             }
             completedAt = SystemClock.elapsedRealtime();
@@ -150,11 +162,11 @@ public final class AppUpdater {
             future.cancel(true);
             HttpURLConnection current = connection;
             if (current != null) NETWORK.execute(current::disconnect);
-            if (value instanceof File) ((File) value).delete();
         }
     }
 
-    private static <T> T race(Context app, String key, String url, boolean metadata, Transfer<T> transfer)
+    private static <T> Attempt<T> race(Context app, String key, String url, Set<String> excluded,
+                                        long deadline, Transfer<T> transfer)
             throws Exception {
         android.content.SharedPreferences prefs = app.getSharedPreferences("update_sources", Context.MODE_PRIVATE);
         String rememberedId = prefs.getString(key, "");
@@ -162,8 +174,8 @@ public final class AppUpdater {
         for (String prefix : MIRRORS) {
             if (!prefix.isEmpty()) mirrors.add(new Source(prefix, prefix, prefix + url));
         }
-        if (metadata) mirrors.add(new Source("jsdelivr", "", JSDELIVR));
         mirrors.add(new Source("direct", "", url));
+        mirrors.removeIf(source -> excluded.contains(source.id));
         Source remembered = null;
         for (Source source : mirrors) {
             if (source.id.equals(rememberedId)) remembered = source;
@@ -175,28 +187,30 @@ public final class AppUpdater {
         Attempt<T> winner = null;
         try {
             if (remembered != null) {
-                Attempt<T> first = submit(remembered, transfer, completed, running);
-                Attempt<T> done = completed.poll(HEAD_START_MS, TimeUnit.MILLISECONDS);
+                Attempt<T> first = submit(remembered, deadline, transfer, completed, running);
+                Attempt<T> done = completed.poll(Math.max(0, Math.min(HEAD_START_MS, deadline - SystemClock.elapsedRealtime())),
+                        TimeUnit.MILLISECONDS);
                 if (done != null) {
-                    if (done.value != null) {
+                    if (done.value != null && done.completedAt < done.deadline) {
                         winner = done;
-                        return done.value;
+                        return done;
                     }
                     failure = preferFailure(failure, done.error);
                     running.remove(first);
+                    if (done.value != null) done.cancel();
                 }
             }
             Source reserve = null;
             for (Source source : mirrors) {
                 if (source == remembered) continue;
                 if (source.id.equals(MIRRORS[3])) reserve = source;
-                else submit(source, transfer, completed, running);
+                else submit(source, deadline, transfer, completed, running);
             }
             long reserveAt = SystemClock.elapsedRealtime() + HEAD_START_MS;
             while (!running.isEmpty() || reserve != null) {
                 long now = SystemClock.elapsedRealtime();
                 if (reserve != null && (now >= reserveAt || running.isEmpty())) {
-                    submit(reserve, transfer, completed, running);
+                    submit(reserve, deadline, transfer, completed, running);
                     reserve = null;
                 }
                 long next = reserve != null ? reserveAt : Long.MAX_VALUE;
@@ -214,14 +228,13 @@ public final class AppUpdater {
                 if (done == null || !running.contains(done)) continue;
                 if (done.value != null && done.completedAt < done.deadline) {
                     winner = done;
-                    prefs.edit().putString(key, done.source.id).apply();
-                    return done.value;
+                    return done;
                 }
                 running.remove(done);
                 if (done.value != null) done.cancel();
                 failure = preferFailure(failure, done.error);
             }
-            throw failure;
+            throw new NoSourceException(failure);
         } finally {
             for (Attempt<T> attempt : running) {
                 if (attempt != winner) attempt.cancel();
@@ -229,9 +242,9 @@ public final class AppUpdater {
         }
     }
 
-    private static <T> Attempt<T> submit(Source source, Transfer<T> transfer,
+    private static <T> Attempt<T> submit(Source source, long deadline, Transfer<T> transfer,
                                          BlockingQueue<Attempt<T>> completed, List<Attempt<T>> running) {
-        Attempt<T> attempt = new Attempt<>(source);
+        Attempt<T> attempt = new Attempt<>(source, deadline);
         running.add(attempt);
         attempt.future = NETWORK.submit(() -> {
             T result = null;
@@ -240,7 +253,7 @@ public final class AppUpdater {
                 result = transfer.run(attempt);
                 attempt.timeout(1);
             } catch (Exception e) {
-                if (result instanceof File) ((File) result).delete();
+                if (attempt.connection != null) attempt.connection.disconnect();
                 result = null;
                 failure = e;
             } finally {
@@ -255,6 +268,10 @@ public final class AppUpdater {
         if (previous instanceof VerificationException) return previous;
         if (next instanceof VerificationException || previous instanceof SocketTimeoutException) return next;
         return previous;
+    }
+
+    private static final class NoSourceException extends IOException {
+        NoSourceException(Exception cause) { super(cause); }
     }
 
     private static final class VerificationException extends IOException {
@@ -272,7 +289,9 @@ public final class AppUpdater {
             attempt.connection = connection;
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(attempt.timeout(2500));
-            connection.setReadTimeout(attempt.timeout(6000));
+            // Android applies the socket read timeout when the request starts.
+            // The race independently cancels a candidate whose headers miss the deadline.
+            connection.setReadTimeout(metadata ? attempt.timeout(6000) : 15000);
             connection.setRequestProperty("Accept", metadata ? "application/json, */*" : "*/*");
             connection.setRequestProperty("Accept-Encoding", "identity");
             connection.setRequestProperty("User-Agent", "MiRearPetOffline");
@@ -285,7 +304,14 @@ public final class AppUpdater {
             String location = connection.getHeaderField("Location");
             connection.disconnect();
             if (location == null || location.isEmpty()) break;
-            url = new URL(url, location);
+            URL upstream = new URL(attempt.source.upstreamUrl());
+            String root = upstream.getPath().substring(0, upstream.getPath().indexOf('/', 1) > 0
+                    ? upstream.getPath().indexOf('/', 1) : upstream.getPath().length());
+            if (!attempt.source.prefix.isEmpty() && location.startsWith(root + "/")) {
+                url = new URL(upstream, location);
+            } else {
+                url = new URL(url, location);
+            }
             if (!attempt.source.prefix.isEmpty() && isGitHubHost(url.getHost())
                     && "https".equalsIgnoreCase(url.getProtocol())) {
                 url = new URL(attempt.source.prefix + url.toExternalForm());
@@ -300,28 +326,36 @@ public final class AppUpdater {
                 || "raw.githubusercontent.com".equalsIgnoreCase(host);
     }
 
-    private static int copy(Attempt<?> attempt, HttpURLConnection connection, OutputStream out,
-                            int limit, InstallJob job) throws Exception {
+    private static void copy(HttpURLConnection connection, OutputStream out, long deadline,
+                             int limit, InstallJob job) throws Exception {
         long total = connection.getContentLengthLong();
         if (total > limit || (job != null && total >= 0 && total < MIN_APK)) {
             throw new VerificationException("安装包大小异常，请重新下载");
         }
-        connection.setReadTimeout(attempt.timeout(6000));
+        checkBodyDeadline(deadline);
         try (InputStream in = connection.getInputStream()) {
             byte[] bytes = new byte[8192];
             int size = 0;
             while (true) {
-                connection.setReadTimeout(attempt.timeout(6000));
+                checkBodyDeadline(deadline);
                 int count = in.read(bytes);
                 if (count == -1) break;
                 size += count;
                 if (size > limit) throw new VerificationException("文件超出大小限制，请重新下载");
                 out.write(bytes, 0, count);
-                if (job != null) job.progress(attempt, size, total);
+                if (job != null) job.progress(size, total);
             }
             if (total >= 0 && total != size) throw new IOException("下载中断，请重试");
-            return size;
+            checkBodyDeadline(deadline);
         }
+    }
+
+    private static void checkBodyDeadline(long deadline) throws SocketTimeoutException {
+        if (SystemClock.elapsedRealtime() >= deadline) throw new SocketTimeoutException();
+    }
+
+    private static void remember(Context app, String key, Source source) {
+        app.getSharedPreferences("update_sources", Context.MODE_PRIVATE).edit().putString(key, source.id).apply();
     }
 
     private static PackageInfo installedPackage(Context app, String pkg, int flags) throws PackageManager.NameNotFoundException {
@@ -339,45 +373,65 @@ public final class AppUpdater {
     public static void checkUpdateAsync(Context context, boolean manual, CheckCallback callback) {
         Context app = context.getApplicationContext();
         if (manual && checkingManually) return;
-        if (!manual && SystemClock.elapsedRealtime() < lastAutoCheck) return;
+        if (!manual && (checkingAutomatically || SystemClock.elapsedRealtime() < lastAutoCheck)) return;
         if (manual) checkingManually = true;
-        else lastAutoCheck = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(10);
+        else checkingAutomatically = true;
         (manual ? MANUAL : AUTO).execute(() -> {
             UpdateInfo result;
             try {
                 PackageInfo current = installedPackage(app, app.getPackageName(), 0);
-                result = race(app, "metadata", VERSION_URL, true, attempt -> {
+                try {
+                    Attempt<UpdateInfo> winner = race(app, "metadata", VERSION_URL, java.util.Collections.emptySet(),
+                            Long.MAX_VALUE, attempt -> readVersion(attempt, current));
+                    remember(app, "metadata", winner.source);
+                    result = winner.value;
+                } catch (NoSourceException primaryFailure) {
                     try {
-                        HttpURLConnection connection = open(attempt, true);
-                        ByteArrayOutputStream out = new ByteArrayOutputStream();
-                        copy(attempt, connection, out, MAX_META, null);
-                        JSONObject json = new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));
-                        long code = json.getLong("version_code");
-                        String name = json.getString("version_name");
-                        String apkUrl = json.getString("apk_url");
-                        String sha = json.optString("apk_sha256", "").trim().toLowerCase(Locale.ROOT);
-                        URL target = new URL(apkUrl);
-                        if (code <= 0 || name.trim().isEmpty() || !"https".equals(target.getProtocol())
-                                || !"github.com".equalsIgnoreCase(target.getHost())
-                                || !target.getPath().startsWith("/" + REPO + "/releases/")
-                                || (!sha.isEmpty() && !sha.matches("[0-9a-f]{64}"))) {
-                            throw new VerificationException("版本信息校验失败，请稍后再试");
-                        }
-                        return new UpdateInfo(code > current.getLongVersionCode(), current.versionName,
-                                code, name, apkUrl, sha, json.optString("notes", ""), "");
-                    } finally {
-                        if (attempt.connection != null) attempt.connection.disconnect();
+                        result = readVersion(new Attempt<>(new Source("jsdelivr", "", JSDELIVR), Long.MAX_VALUE), current);
+                    } catch (Exception fallbackFailure) {
+                        throw preferFailure((Exception) primaryFailure.getCause(), fallbackFailure);
                     }
-                });
+                }
             } catch (Exception e) {
                 result = new UpdateInfo(false, getLocalVersionName(app), 0, "", "", "", "", networkError(e));
             }
             UpdateInfo finalResult = result;
             MAIN.post(() -> {
-                if (manual) checkingManually = false;
+                if (manual) {
+                    checkingManually = false;
+                } else {
+                    checkingAutomatically = false;
+                    if (finalResult.error.isEmpty()) {
+                        lastAutoCheck = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(10);
+                    }
+                }
                 callback.onResult(finalResult);
             });
         });
+    }
+
+    private static UpdateInfo readVersion(Attempt<UpdateInfo> attempt, PackageInfo current) throws Exception {
+        try {
+            HttpURLConnection connection = open(attempt, true);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            copy(connection, out, attempt.deadline, MAX_META, null);
+            JSONObject json = new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));
+            long code = json.getLong("version_code");
+            String name = json.getString("version_name");
+            String apkUrl = json.getString("apk_url");
+            String sha = json.optString("apk_sha256", "").trim().toLowerCase(Locale.ROOT);
+            URL target = new URL(apkUrl);
+            if (code <= 0 || name.trim().isEmpty() || !"https".equals(target.getProtocol())
+                    || !"github.com".equalsIgnoreCase(target.getHost())
+                    || !target.getPath().startsWith("/" + REPO + "/releases/")
+                    || (!sha.isEmpty() && !sha.matches("[0-9a-f]{64}"))) {
+                throw new VerificationException("版本信息校验失败，请稍后再试");
+            }
+            return new UpdateInfo(code > current.getLongVersionCode(), current.versionName,
+                    code, name, apkUrl, sha, json.optString("notes", ""), "");
+        } finally {
+            if (attempt.connection != null) attempt.connection.disconnect();
+        }
     }
 
     private static final class InstallJob {
@@ -391,12 +445,12 @@ public final class AppUpdater {
         boolean awaitingPermission;
         boolean confirmShown;
         boolean committing;
-        boolean returnedFromConfirm;
-        int confirmResult = Activity.RESULT_CANCELED;
+        long sessionMissingSince = -1;
+        final Runnable reconcileTask = () -> reconcile(this);
         Intent confirmation;
         String status = "正在连接下载源…";
         long progressAt;
-        int progressBytes;
+        volatile int downloadAttempt;
         Runnable timeout;
 
         InstallJob(Context app, UpdateInfo update) {
@@ -409,15 +463,15 @@ public final class AppUpdater {
 
         String packageName() { return shizuku ? SHIZUKU_PACKAGE : app.getPackageName(); }
 
-        synchronized void progress(Attempt<?> attempt, int bytes, long total) {
+        void progress(int bytes, long total) {
             long now = SystemClock.elapsedRealtime();
-            if (now < progressAt + 150 || bytes < progressBytes) return;
+            if (now < progressAt + 150) return;
             progressAt = now;
-            progressBytes = bytes;
+            int transfer = downloadAttempt;
             String count = Math.max(1, bytes / 1024) + " KB";
             String label = total > 0 ? "正在下载 " + (100L * bytes / total) + "% (" + count + ")" : "正在下载 " + count;
             MAIN.post(() -> {
-                if (active == this && !attempt.cancelled && apk == null) setStatus(this, label);
+                if (active == this && downloadAttempt == transfer && apk == null) setStatus(this, label);
             });
         }
     }
@@ -455,27 +509,56 @@ public final class AppUpdater {
                 cache.delete();
             }
         }
-        File winner = race(job.app, job.shizuku ? "shizuku" : "apk", job.url, false, attempt -> {
-            File temp = File.createTempFile("apk-", ".apk", job.app.getCacheDir());
-            boolean valid = false;
+        String key = job.shizuku ? "shizuku" : "apk";
+        Set<String> failed = new HashSet<>();
+        long deadline = SystemClock.elapsedRealtime() + DOWNLOAD_TIMEOUT_MS;
+        Exception failure = new SocketTimeoutException();
+        while (failed.size() < MIRRORS.length && deadline > SystemClock.elapsedRealtime()) {
             try {
-                try (OutputStream out = new FileOutputStream(temp)) {
-                    copy(attempt, open(attempt, false), out, MAX_APK, job);
-                } finally {
-                    if (attempt.connection != null) attempt.connection.disconnect();
+                Attempt<HttpURLConnection> winner = race(job.app, key, job.url, failed, deadline, attempt -> {
+                    HttpURLConnection connection = open(attempt, false);
+                    long size = connection.getContentLengthLong();
+                    String type = connection.getContentType();
+                    if (size > MAX_APK || (size >= 0 && size < MIN_APK)
+                            || (type != null && type.toLowerCase(Locale.ROOT).startsWith("text/"))) {
+                        throw new VerificationException("下载源未返回有效安装包");
+                    }
+                    return connection;
+                });
+                failed.add(winner.source.id);
+                downloadWinner(job, winner.value, cache, deadline);
+                remember(job.app, key, winner.source);
+                return cache;
+            } catch (Exception e) {
+                if (e instanceof NoSourceException) {
+                    failure = preferFailure(failure, (Exception) e.getCause());
+                    break;
                 }
-                verify(job, temp);
-                valid = true;
-                return temp;
-            } finally {
-                if (!valid) temp.delete();
+                failure = preferFailure(failure, e);
             }
-        });
+        }
+        throw failure;
+    }
+
+    private static void downloadWinner(InstallJob job, HttpURLConnection connection, File cache, long deadline)
+            throws Exception {
+        File temp = null;
+        ScheduledFuture<?> cutoff = DEADLINES.schedule(() -> NETWORK.execute(connection::disconnect),
+                Math.max(0, deadline - SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS);
         try {
-            if (!winner.renameTo(cache)) throw new IOException("无法保存安装包");
-            return cache;
+            job.downloadAttempt++;
+            job.progressAt = 0;
+            temp = File.createTempFile("apk-", ".apk", job.app.getCacheDir());
+            try (OutputStream out = new FileOutputStream(temp)) {
+                copy(connection, out, deadline, MAX_APK, job);
+            }
+            verify(job, temp);
+            checkBodyDeadline(deadline);
+            if (!temp.renameTo(cache)) throw new IOException("无法保存安装包");
         } finally {
-            winner.delete();
+            cutoff.cancel(false);
+            connection.disconnect();
+            if (temp != null) temp.delete();
         }
     }
 
@@ -505,8 +588,11 @@ public final class AppUpdater {
             throw new VerificationException("安装包身份校验失败，请重新下载");
         }
         Signature[] signers = archive.signingInfo.getApkContentsSigners();
+        if (signers == null || signers.length == 0) {
+            throw new VerificationException("安装包缺少签名证书，请重新下载");
+        }
         if (job.shizuku) {
-            if (signers.length != 1 || !SHIZUKU_CERT.equals(hex(MessageDigest.getInstance("SHA-256")
+            if (signers.length != 1 || signers[0] == null || !SHIZUKU_CERT.equals(hex(MessageDigest.getInstance("SHA-256")
                     .digest(signers[0].toByteArray())))) {
                 throw new VerificationException("Shizuku 官方签名校验失败，请重新下载");
             }
@@ -516,10 +602,12 @@ public final class AppUpdater {
         if (archive.getLongVersionCode() != job.version || job.version <= installed.getLongVersionCode()) {
             throw new VerificationException("安装包版本与更新信息不符，请重新检查更新");
         }
-        if (installed.signingInfo != null) {
+        Signature[] installedSigners = installed.signingInfo == null ? null
+                : installed.signingInfo.getApkContentsSigners();
+        if (installedSigners != null && installedSigners.length > 0) {
             for (Signature candidate : signers) {
-                for (Signature current : installed.signingInfo.getApkContentsSigners()) {
-                    if (candidate.equals(current)) return;
+                for (Signature current : installedSigners) {
+                    if (candidate != null && candidate.equals(current)) return;
                 }
             }
         }
@@ -539,7 +627,7 @@ public final class AppUpdater {
         if (job == null) return;
         if (job.sessionId >= 0) {
             if (job.confirmation != null) showConfirmation(job);
-            else if (job.confirmShown) MAIN.postDelayed(() -> reconcile(job), 250);
+            else if (job.confirmShown) scheduleReconcile(job, 250);
         } else if (job.apk != null && !job.committing) {
             if (job.awaitingPermission && !job.app.getPackageManager().canRequestPackageInstalls()) {
                 finish(job, "请开启「允许来自此来源的应用」后重试，安装包已保留", false);
@@ -553,13 +641,12 @@ public final class AppUpdater {
         if (foreground == activity) foreground = null;
     }
 
-    static void onActivityResult(int request, int resultCode) {
+    static void onActivityResult(int request) {
         InstallJob job = active;
         if (job == null) return;
         if (request == REQ_INSTALL_CONFIRM && job.confirmShown) {
-            job.returnedFromConfirm = true;
-            job.confirmResult = resultCode;
-            MAIN.postDelayed(() -> reconcile(job), 250);
+            armInstallTimeout(job, INSTALL_TIMEOUT_MS);
+            scheduleReconcile(job, 250);
         }
     }
 
@@ -612,8 +699,7 @@ public final class AppUpdater {
                 PendingIntent pending = PendingIntent.getBroadcast(job.app, id, callback, flags);
                 MAIN.post(() -> {
                     job.sessionId = sessionId;
-                    job.timeout = () -> finish(job, "等待系统安装超时，请重新点击安装", true);
-                    MAIN.postDelayed(job.timeout, INSTALL_TIMEOUT_MS);
+                    armInstallTimeout(job, INSTALL_TIMEOUT_MS);
                 });
                 session.commit(pending.getIntentSender());
             }
@@ -638,11 +724,13 @@ public final class AppUpdater {
         }
         if (job.sessionId != sessionId) return;
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            if (job.confirmShown) return;
             if (confirmation == null) {
                 finish(job, "系统未提供安装确认，请检查安装权限后重试", true);
                 return;
             }
             job.confirmation = confirmation;
+            armInstallTimeout(job, CONFIRM_TIMEOUT_MS);
             setStatus(job, "请在系统弹窗中确认安装");
             showConfirmation(job);
             return;
@@ -656,23 +744,55 @@ public final class AppUpdater {
         try {
             foreground.startActivityForResult(job.confirmation, REQ_INSTALL_CONFIRM);
             job.confirmShown = true;
+            armInstallTimeout(job, CONFIRM_TIMEOUT_MS);
             job.confirmation = null;
         } catch (RuntimeException e) {
             finish(job, "无法打开系统安装界面，请检查安装权限后重试", true);
         }
     }
 
+    private static void armInstallTimeout(InstallJob job, long delay) {
+        if (job.timeout != null) MAIN.removeCallbacks(job.timeout);
+        job.timeout = () -> {
+            if (active != job) return;
+            if (job.confirmShown) {
+                reconcile(job);
+                if (active == job) armInstallTimeout(job, INSTALL_TIMEOUT_MS);
+            } else {
+                finish(job, "等待系统安装超时，请重新点击安装", true);
+            }
+        };
+        MAIN.postDelayed(job.timeout, delay);
+    }
+
+    private static void scheduleReconcile(InstallJob job, long delay) {
+        MAIN.removeCallbacks(job.reconcileTask);
+        MAIN.postDelayed(job.reconcileTask, delay);
+    }
+
     private static void reconcile(InstallJob job) {
         if (active != job || !job.confirmShown) return;
-        PackageInstaller installer = job.app.getPackageManager().getPackageInstaller();
         try {
-            for (PackageInstaller.SessionInfo session : installer.getMySessions()) {
-                if (session.getSessionId() == job.sessionId && session.isActive()
-                        && !(job.returnedFromConfirm && job.confirmResult == Activity.RESULT_CANCELED)) return;
+            for (PackageInstaller.SessionInfo session : job.app.getPackageManager().getPackageInstaller().getMySessions()) {
+                if (session.getSessionId() == job.sessionId) {
+                    job.sessionMissingSince = -1;
+                    scheduleReconcile(job, session.isActive() ? 2500 : 4000);
+                    return;
+                }
             }
         } catch (RuntimeException e) {
             DiagLog.log("Update", "无法读取安装会话 " + e);
-            if (!job.returnedFromConfirm) return;
+            job.sessionMissingSince = -1;
+            scheduleReconcile(job, 4000);
+            return;
+        }
+
+        long now = SystemClock.elapsedRealtime();
+        if (job.sessionMissingSince < 0) job.sessionMissingSince = now;
+        long remaining = SESSION_GRACE_MS - (now - job.sessionMissingSince);
+        if (remaining > 0) {
+            scheduleReconcile(job, remaining);
+            return;
         }
         try {
             PackageInfo installed = installedPackage(job.app, job.packageName(), 0);
@@ -682,9 +802,7 @@ public final class AppUpdater {
                 return;
             }
         } catch (PackageManager.NameNotFoundException ignored) {}
-        if (job.returnedFromConfirm || foreground != null) {
-            finish(job, "安装已取消，请重新点击安装并在系统弹窗中确认", true);
-        }
+        finish(job, "安装已取消，请重新点击安装并在系统弹窗中确认", false);
     }
 
     private static void abandon(PackageInstaller installer, int id) {
@@ -697,6 +815,7 @@ public final class AppUpdater {
     private static void finish(InstallJob job, String message, boolean abandonSession) {
         if (active != job) return;
         if (job.timeout != null) MAIN.removeCallbacks(job.timeout);
+        MAIN.removeCallbacks(job.reconcileTask);
         if (abandonSession) {
             int sessionId = job.sessionId;
             NETWORK.execute(() -> abandon(job.app.getPackageManager().getPackageInstaller(), sessionId));
@@ -744,6 +863,7 @@ public final class AppUpdater {
     }
 
     private static String networkError(Exception e) {
+        if (e instanceof NoSourceException) e = (Exception) e.getCause();
         if (e instanceof VerificationException) return e.getMessage();
         if (e instanceof SocketTimeoutException) return "连接或下载超时，请切换网络后重试";
         if (e instanceof java.net.UnknownHostException) return "无法连接下载源，请检查网络后重试";
