@@ -107,7 +107,9 @@ public final class RearShellHelper {
             boolean manual = "project".equals(mode) || "guard_repin_user".equals(mode);
             String result;
             switch (mode) {
+                case "guard_repin_lock":
                 case "guard_repin":
+                    transition = mode.endsWith("_lock");
                     result = refront(atm, atmClass, getRoots, moveRoot, pkg, url, false);
                     break;
                 case "guard_repin_user":
@@ -142,14 +144,144 @@ public final class RearShellHelper {
         }
     }
 
+    private static Object[] wakeLockArgs(Method method, IBinder token, int displayId) {
+        Class<?>[] types = method.getParameterTypes();
+        if (types.length < 7 || types.length > 9 || types[0] != IBinder.class || types[1] != int.class
+                || types[2] != String.class || types[3] != String.class
+                || types[4] != android.os.WorkSource.class || types[5] != String.class) return null;
+        Object[] args = new Object[types.length];
+        args[0] = token;
+        args[1] = android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK;
+        args[2] = "MiRearPet::rear-screen-on";
+        args[3] = "com.android.shell";
+        // Display id follows historyTag. Newer APIs append callback and flags.
+        int displayIndex = -1;
+        for (int i = 6; i < types.length; i++) {
+            if (types[i] == int.class) {
+                if (displayIndex < 0) displayIndex = i;
+                else args[i] = 0;
+            } else if (types[i] == long.class) args[i] = 0L;
+            else if (types[i] == boolean.class) args[i] = false;
+            else if (types[i].isPrimitive()) return null;
+        }
+        if (displayIndex < 0) return null;
+        args[displayIndex] = displayId;
+        return args;
+    }
+
+    private static String signature(Method m) {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (Class<?> type : m.getParameterTypes()) names.add(type.getSimpleName());
+        return "(" + String.join(",", names) + ")";
+    }
+
+    private static void printSignatures() {
+        StringBuilder out = new StringBuilder("IPowerManager.acquireWakeLock:");
+        try {
+            for (Method m : Class.forName("android.os.IPowerManager").getMethods())
+                if ("acquireWakeLock".equals(m.getName())) out.append(" ").append(signature(m));
+        } catch (Throwable t) { out.append(t.getClass().getSimpleName()); }
+        System.out.println(out);
+    }
+
+    private static Method acquireRearWakeLock(Class<?> api, Object power, IBinder token, int displayId) {
+        Throwable last = null;
+        for (Method m : api.getMethods()) {
+            if (!"acquireWakeLock".equals(m.getName())) continue;
+            Object[] args = wakeLockArgs(m, token, displayId);
+            if (args == null || displayId != 1) continue;
+            try {
+                m.invoke(power, args);
+                System.out.println("WAKELOCK:ACQUIRED sig=" + signature(m) + " displayId=1");
+                return m;
+            } catch (ReflectiveOperationException | IllegalArgumentException e) {
+                last = e.getCause() == null ? e : e.getCause();
+            }
+        }
+        System.out.println(last == null ? "WAKELOCK:NO_MATCH" : "WAKELOCK:INVOKE_FAILED " + oneLine(last.toString()));
+        printSignatures();
+        return null;
+    }
+
     private static void dumpEnvironment(Object atm, Method getRoots, String pkg) throws Exception {
         dumpRoots("snapshot", atm, getRoots, pkg);
-        String disp = runCmd("sh", "-c",
-                "dumpsys display | grep -E 'mState=|DisplayDeviceInfo\\{|DisplayViewport\\{' | head -n 20");
-        System.out.println("LOG:displays=" + oneLine(disp, 500));
-        String win = runCmd("sh", "-c",
-                "dumpsys window displays | grep -E 'Display: mDisplayId=|mCurrentFocus=|mFocusedApp=|Window\\{.*(" + pkg + "|subscreen)' | head -n 25");
-        System.out.println("LOG:windows=" + oneLine(win, 600));
+        printSignatures();
+        String views = runCmd("sh", "-c", "dumpsys display | grep DisplayViewport");
+        for (int id = 0; id <= 1; id++) {
+            try {
+                Object info = getDisplayInfo(id);
+                Class<?> type = info.getClass();
+                String active = "?";
+                for (String line : views.split("\n")) {
+                    java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                            "DisplayViewport\\{[^}]*?\\bdisplayId=" + id + "\\b[^}]*\\}").matcher(line);
+                    if (m.find()) {
+                        java.util.regex.Matcher a = java.util.regex.Pattern.compile("isActive=(true|false)").matcher(m.group());
+                        if (a.find()) active = a.group(1);
+                    }
+                }
+                System.out.println("d" + id + " state=" + type.getField("state").getInt(info)
+                        + " isActive=" + active + " size=" + type.getField("logicalWidth").getInt(info)
+                        + "x" + type.getField("logicalHeight").getInt(info));
+            } catch (Exception e) { System.out.println("d" + id + " unavailable"); }
+        }
+        String windows = runCmd("sh", "-c", "dumpsys window displays | grep -E 'Display: mDisplayId=|m(CurrentFocus|FocusedApp|ObscuringWindow|LastWakeLockObscuringWindow|TopFullscreenOpaqueWindowState)='");
+        boolean rear = false;
+        for (String line : windows.split("\n")) {
+            String value = line.trim();
+            if (value.startsWith("Display: mDisplayId=")) rear = value.matches("Display: mDisplayId=1\\b.*");
+            else if (rear && value.startsWith("m")) System.out.println(value);
+        }
+    }
+
+    private static boolean transition, autoRepin;
+
+    private static String automaticFront(Object atm, Method roots, String pkg) throws Exception {
+        autoRepin = true;
+        boolean woke = false;
+        int rootId = -1;
+        for (int step = 0; step <= 3; step++) {
+            String blocker = findYieldBlocker(atm, roots, pkg, 1);
+            if (blocker != null) return "OK:yield:" + blocker;
+            TaskInfo task = findTask(atm, roots, pkg, "RearPetActivity");
+            if (task == null) return "OK:no_rear_task";
+            if (task.displayId != 1) return "FAIL:wrong_display:d=" + task.displayId;
+            if (task.visible) return step == 0 ? "OK:already_on_rear"
+                    : woke ? "OK:refront_woke_visible" : "OK:refront_visible";
+            if (step == 3) break;
+            if (step == 0) rootId = task.rootId;
+            if (rootId != task.rootId) return "OK:yield:task_changed";
+            boolean launcher = false;
+            for (Object root : (List<?>) roots.invoke(atm)) {
+                Class<?> t = root.getClass();
+                if (t.getField("displayId").getInt(root) != 1 || !t.getField("visible").getBoolean(root)) continue;
+                ComponentName top = (ComponentName)t.getField("topActivity").get(root);
+                if (top == null || !top.getClassName().endsWith("SubScreenLauncher")) return "OK:yield:other_rear";
+                launcher = true;
+            }
+            if (!launcher) return "OK:yield:no_rear_launcher";
+            if (!queryApp("guard")) return "OK:yield:cancelled";
+            Object info = getDisplayInfo(1);
+            if (info == null) return "FAIL:rear_display_missing";
+            int state = info.getClass().getField("state").getInt(info);
+            if (step == 0) {
+                if (state == android.view.Display.STATE_ON) continue;
+                if (state != android.view.Display.STATE_DOZE && state != android.view.Display.STATE_DOZE_SUSPEND
+                        && !(transition && state == android.view.Display.STATE_OFF)) return "OK:yield:rear_off";
+                wakeDisplay(1);
+                woke = true;
+                for (int i = 0; i < 5 && !rearOn(); i++) SystemClock.sleep(50);
+                if (!rearOn()) return "WARN:refront_still_hidden:wake_timeout";
+                continue;
+            }
+            if (state != android.view.Display.STATE_ON) return "WARN:refront_still_hidden:dimmed";
+            if (step == 1) tryMoveTaskToFront(rootId, atm, roots, pkg, false);
+            else runCmd("am", "start", "--display", "1", "--activity-reorder-to-front",
+                    "--activity-single-top", "-n", pkg + "/.RearPetActivity", "--ez", "existing_only", "true",
+                    "--ez", "strict_rear", "true", "--ei", "target_display", "1");
+            SystemClock.sleep(220);
+        }
+        return "WARN:refront_still_hidden";
     }
 
     private static void dumpRoots(String label, Object atm, Method getRoots, String pkg) throws Exception {
@@ -160,6 +292,7 @@ public final class RearShellHelper {
         }
         StringBuilder sb = new StringBuilder();
         int count = 0;
+        boolean frontSeen = false;
         for (Object root : roots) {
             Class<?> type = root.getClass();
             int rootId = type.getField("taskId").getInt(root);
@@ -170,7 +303,8 @@ public final class RearShellHelper {
             String[] names = (String[]) type.getField("childTaskNames").get(root);
             int nChildren = names != null ? names.length : 0;
             boolean relevant = vis || dId != 0 || topStr.contains(pkg) || topStr.contains("subscreen");
-            if (relevant && count < 12) {
+            if ("snapshot".equals(label) ? dId == 1 || (dId == 0 && !frontSeen && vis) : relevant && count < 12) {
+                if (dId == 0) frontSeen = true;
                 sb.append("{id=").append(rootId)
                         .append(",d=").append(dId)
                         .append(",vis=").append(vis)
@@ -181,49 +315,6 @@ public final class RearShellHelper {
             }
         }
         System.out.println("LOG:roots_" + label + "(total=" + roots.size() + ")=" + sb.toString().trim());
-    }
-
-    private static Method acquireRearWakeLock(Class<?> api, Object power, IBinder token, int displayId)
-            throws ReflectiveOperationException {
-        for (Method method : api.getMethods()) {
-            Class<?>[] types = method.getParameterTypes();
-            if (!"acquireWakeLock".equals(method.getName()) || types.length < 7 || types.length > 9
-                    || types[0] != IBinder.class || types[1] != int.class
-                    || types[2] != String.class || types[3] != String.class
-                    || types[4] != android.os.WorkSource.class || types[5] != String.class) continue;
-            int displayIndex = -1;
-            for (int i = 6; i < types.length; i++) {
-                if (types[i] == int.class) {
-                    if (displayIndex != -1) {
-                        displayIndex = -1;
-                        break;
-                    }
-                    displayIndex = i;
-                } else if (types[i].isPrimitive() && types[i] != boolean.class && types[i] != long.class) {
-                    displayIndex = -1;
-                    break;
-                }
-            }
-            if (displayIndex == -1) continue;
-            Object[] args = new Object[types.length];
-            args[0] = token;
-            args[1] = android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK;
-            args[2] = "MiRearPet::rear-screen-on";
-            args[3] = "com.android.shell";
-            for (int i = 6; i < types.length; i++) {
-                if (types[i] == boolean.class) args[i] = false;
-                if (types[i] == long.class) args[i] = 0L;
-            }
-            args[displayIndex] = displayId;
-            try {
-                method.invoke(power, args);
-                return method;
-            } catch (ReflectiveOperationException e) {
-                System.out.println("WAKELOCK:INVOKE_FAILED " + oneLine(e.toString()));
-            }
-        }
-        System.out.println("WAKELOCK:NO_MATCH");
-        return null;
     }
 
     /**
@@ -249,11 +340,11 @@ public final class RearShellHelper {
 
             if (!cameraPaused) {
                 lockHeld = acquireRearWakeLock(powerApi, power, wakeToken, displayId) != null;
-                if (lockHeld) System.out.println("LOG:rear_wakelock=ACQUIRED displayId=" + displayId);
             }
         } catch (Throwable t) {
             Throwable c = t.getCause() != null ? t.getCause() : t;
-            System.out.println("LOG:rear_wakelock=ERR:" + c.getClass().getSimpleName() + ":" + oneLine(String.valueOf(c.getMessage()), 160));
+            printSignatures();
+            System.out.println("WAKELOCK:INVOKE_FAILED " + c.getClass().getSimpleName() + ":" + oneLine(String.valueOf(c.getMessage()), 160));
         }
         System.out.flush();
 
@@ -277,12 +368,7 @@ public final class RearShellHelper {
                 } else if ("resume_lock".equals(cmd)) {
                     cameraPaused = false;
                     if (!lockHeld && power != null && powerApi != null) {
-                        try {
-                            lockHeld = acquireRearWakeLock(powerApi, power, wakeToken, displayId) != null;
-                            if (lockHeld) System.out.println("LOG:rear_wakelock=RESUMED displayId=" + displayId);
-                        } catch (ReflectiveOperationException e) {
-                            System.out.println("WAKELOCK:RESUME_FAILED " + oneLine(e.toString()));
-                        }
+                        lockHeld = acquireRearWakeLock(powerApi, power, wakeToken, displayId) != null;
                     }
                     System.out.flush();
                 } else if ("wake".equals(cmd)) {
@@ -329,11 +415,12 @@ public final class RearShellHelper {
 
     private static boolean safeToFocus(Object atm, Method roots, String pkg, boolean manual) throws Exception {
         return findYieldBlocker(atm, roots, pkg, 1) == null && queryApp("guard")
-                && (manual || (isRearAwake() && isFrontOffAndLocked()));
+                && (manual || (isRearAwake() && (autoRepin || isFrontOffAndLocked())));
     }
 
     private static String refront(Object atm, Class<?> atmClass, Method getRoots, Method moveRoot,
                                   String pkg, String url, boolean userRequested) throws Exception {
+        if (!userRequested) return automaticFront(atm, getRoots, pkg);
         TaskInfo task = findTask(atm, getRoots, pkg, "RearPetActivity");
         for (int attempt = 0; attempt < 2; attempt++) {
             if (!userRequested && !isRearAwake()) return "OK:defer_rear_off";
@@ -666,7 +753,7 @@ public final class RearShellHelper {
                 }
                 if (names != null) {
                     for (String n : names) {
-                        if (n == null || n.contains(pkg)) continue;
+                        if (n == null || n.startsWith(pkg + "/")) continue;
                         if (isCameraComponent(n)) return "rear_camera:" + n;
                         if (isProtectedRearComponent(n)) return "rear_system:" + n;
                     }
@@ -722,7 +809,7 @@ public final class RearShellHelper {
             }
             if (names != null) {
                 for (String n : names) {
-                    if (n != null && n.contains(pkg) && n.contains(activityShort)) {
+                    if (n != null && n.startsWith(pkg + "/") && n.contains(activityShort)) {
                         return new TaskInfo(rootId, displayId, visible, n, nChildren);
                     }
                 }

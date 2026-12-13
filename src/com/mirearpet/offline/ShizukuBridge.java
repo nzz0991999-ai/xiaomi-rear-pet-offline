@@ -522,7 +522,8 @@ public final class ShizukuBridge {
     }
 
     static boolean confirmedOnRear(String output) {
-        return output.contains("OK:already_on_rear") || output.contains("OK:refront_silent")
+        return output.contains("OK:refront_woke_visible") || output.contains("OK:refront_visible")
+                || output.contains("OK:already_on_rear") || output.contains("OK:refront_silent")
                 || output.contains("OK:started_rear");
     }
 
@@ -568,6 +569,7 @@ public final class ShizukuBridge {
                 requestBinderFromManager(app);
             }
             if (!isBinderAlive() || !isPermissionGranted()) {
+                DiagLog.snapshot("Shizuku 未授权或未连接");
                 DiagLog.log("Diag", "Shizuku 未授权或未连接");
                 postCallback(cb, false, "请先启动并授权 Shizuku 后再采集状态");
                 return;
@@ -581,8 +583,9 @@ public final class ShizukuBridge {
                     app.getPackageName()
             };
             ShellResult res = runShellSync(cmd);
-            DiagLog.log("Diag", "exit=" + res.exitCode + "\n" + res.output);
-            postCallback(cb, res.ok, res.ok ? "已采集屏幕状态，可点击「复制诊断信息」发送反馈" : "未能采集状态，请确认 Shizuku 正在运行后重试");
+            DiagLog.snapshot(res.output);
+            DiagLog.log("Diag", "快照 exit=" + res.exitCode);
+            postCallback(cb, res.ok, res.ok ? "已采集屏幕状态，可点击「复制诊断日志」发送反馈" : "未能采集状态，请确认 Shizuku 正在运行后重试");
         });
     }
 
@@ -592,7 +595,7 @@ public final class ShizukuBridge {
      */
     public static void ensureRearKeepAlive(RearGuardService guard) {
         DAEMON_EXEC.execute(() -> {
-            if (keepAliveStdin == null && guard.canRunRecovery("guard_repin")) {
+            if (keepAliveStdin == null && guard.canRunRecovery("keepalive")) {
                 startRearKeepAliveInternal(guard.getApplicationContext(), 1);
             }
         });
@@ -633,6 +636,7 @@ public final class ShizukuBridge {
                     try (BufferedReader br = new BufferedReader(new InputStreamReader(new ParcelFileDescriptor.AutoCloseInputStream(inFd)))) {
                         String line;
                         while ((line = br.readLine()) != null) {
+                            DiagLog.wakeResult(line);
                             DiagLog.log("KeepAlive", line);
                         }
                     } catch (Throwable ignored) {

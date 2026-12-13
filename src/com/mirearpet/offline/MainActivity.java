@@ -1164,13 +1164,13 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         dbrLp.bottomMargin = dp(8);
         diagBtnRow.setLayoutParams(dbrLp);
 
-        Button copyLogBtn = makeButton("复制诊断信息", Color.parseColor("#0D3B4C"),
+        Button copyLogBtn = makeButton("复制诊断日志", Color.parseColor("#0D3B4C"),
                 Color.parseColor("#8CF6FF"), Color.parseColor("#34E8FF"));
         copyLogBtn.setTextSize(12f);
         LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f);
         clLp.rightMargin = dp(6);
         copyLogBtn.setLayoutParams(clLp);
-        copyLogBtn.setOnClickListener(v -> copyLogsToClipboard());
+        copyLogBtn.setOnClickListener(v -> collectReport(false));
         diagBtnRow.addView(copyLogBtn);
 
         Button snapBtn = makeButton("采集屏幕状态", Color.parseColor("#182436"),
@@ -1192,6 +1192,10 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         });
         diagBtnRow.addView(clearLogBtn);
         diagContentBox.addView(diagBtnRow);
+        Button upload = makeButton("上传故障报告", Color.parseColor("#0D3B4C"),
+                Color.parseColor("#8CF6FF"), Color.parseColor("#34E8FF"));
+        upload.setOnClickListener(v -> collectReport(true));
+        diagContentBox.addView(upload);
 
         diagLogView = new TextView(this);
         diagLogView.setText(diagnosticSummary());
@@ -1637,27 +1641,80 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                 + "\n自动常驻：" + (RearGuardService.isRunning ? "运行中" : "未开启");
     }
 
-    private void copyLogsToClipboard() {
+    private boolean diagBusy;
+
+    private void copyReport(String text) {
         try {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) {
-                int did = prefs.getInt("display_id", 1);
-                int curRot = ShizukuBridge.getDisplayRotation(this, did);
-                int offRot = prefs.getInt("official_rear_rot", -1);
-                String header = "v" + AppUpdater.getLocalVersionName(this)
-                        + " " + Build.MODEL
-                        + " A" + Build.VERSION.RELEASE
-                        + " Shz=" + (ShizukuBridge.isPermissionGranted() ? "OK" : (ShizukuBridge.isBinderAlive() ? "NO_PERM" : "OFF"))
-                        + " Grd=" + (RearGuardService.isRunning ? "ON" : "OFF")
-                        + " d" + did + "=" + ShizukuBridge.getDisplayState(this, did)
-                        + " r" + curRot + "/" + offRot;
-                String compact = header + "\n" + DiagLog.getTailText(100);
-                cm.setPrimaryClip(ClipData.newPlainText("MiRearPetOffline_DiagLog", compact));
-                showToast("已复制诊断信息，可直接粘贴反馈");
+            cm.setPrimaryClip(ClipData.newPlainText("背屏诊断", text));
+            showToast("已复制到剪贴板");
+        } catch (Exception e) { showToast("复制失败，请检查剪贴板权限"); }
+    }
+
+    private void collectReport(boolean upload) {
+        if (diagBusy) { showToast("正在处理诊断报告"); return; }
+        diagBusy = true;
+        showToast("正在采集背屏状态…");
+        ShizukuBridge.collectDiagnostics(this, (ok, detail) -> {
+            diagBusy = false;
+            if (isFinishing() || isDestroyed()) return;
+            try {
+                org.json.JSONObject report = DiagLog.buildStructuredJson(this, "");
+                if (!upload) { copyReport(DiagLog.buildLocalReport(report)); return; }
+                String endpoint = DiagUploader.endpoint(prefs);
+                if (endpoint.isEmpty()) { fallback(report, "云端地址尚未配置"); return; }
+                android.widget.EditText note = new android.widget.EditText(this);
+                note.setSingleLine();
+                note.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(180)});
+                note.setHint("选填，例如手动锁屏后背屏退回桌面");
+                new android.app.AlertDialog.Builder(this).setTitle("确认故障报告")
+                        .setMessage(Build.MODEL + " / Android " + Build.VERSION.RELEASE + " / v"
+                                + AppUpdater.getLocalVersionName(this) + "\n"
+                                + report.getJSONArray("events").length() + " 条事件，含守护状态、任务包名与窗口信息。"
+                                + (ok ? "" : "\n系统快照采集不完整。")
+                                + "\n已遮蔽 IP、网址和密钥字段。请勿填写个人信息。报告保存 7 天。"
+                                + "\n上传至 " + new java.net.URL(endpoint).getHost())
+                        .setView(note).setNegativeButton("取消", null)
+                        .setPositiveButton("确认上传", (dialog, which) -> sendReport(report, endpoint, note.getText().toString()))
+                        .show();
+            } catch (Exception e) { showToast("生成预览失败，请检查上传地址或复制诊断日志"); }
+        });
+    }
+
+    private void fallback(org.json.JSONObject report, String reason) {
+        new android.app.AlertDialog.Builder(this).setTitle("未能上传报告").setMessage(reason)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("改用复制完整诊断文本", (d, w) -> copyReport(DiagLog.buildLocalReport(report))).show();
+    }
+
+    private void sendReport(org.json.JSONObject report, String endpoint, String note) {
+        diagBusy = true;
+        new Thread(() -> {
+            try {
+                report.put("user_note", DiagLog.redact(note));
+                String code = DiagUploader.upload(endpoint, report);
+                runOnUiThread(() -> {
+                    diagBusy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    TextView label = new TextView(this);
+                    label.setGravity(android.view.Gravity.CENTER);
+                    label.setTextSize(30);
+                    label.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                    label.setText(code);
+                    String share = "背屏诊断码：" + code + "（v" + AppUpdater.getLocalVersionName(this)
+                            + " / " + Build.MODEL + " / A" + Build.VERSION.RELEASE + "）";
+                    new android.app.AlertDialog.Builder(this).setTitle("上传成功，诊断码有效期 7 天").setView(label)
+                            .setPositiveButton("复制短码发群里", (d, w) -> copyReport(share))
+                            .setNegativeButton("关闭", null).show();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    diagBusy = false;
+                    if (!isFinishing() && !isDestroyed()) fallback(report,
+                            e.getClass() == java.io.IOException.class ? e.getMessage() : "连接失败，请检查网络或稍后重试");
+                });
             }
-        } catch (Throwable t) {
-            showToast("复制诊断信息失败，请重试");
-        }
+        }, "DiagUpload").start();
     }
 
     private void refreshAllUi() {

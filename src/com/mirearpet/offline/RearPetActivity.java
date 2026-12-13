@@ -43,6 +43,14 @@ public class RearPetActivity extends Activity {
     public static final String OFFLINE_URL = "file:///android_asset/pet.html";
     public static final String PREFS_NAME = "mi_rear_pet_offline";
 
+    private boolean lifecycleResumed, windowFocused;
+    private void updateVisibility(String event) {
+        if (rearInstanceRef.get() != this) return;
+        isVisible = lifecycleResumed && windowFocused && currentDisplayId() == 1;
+        DiagLog.log("Pet", event + " resumed=" + lifecycleResumed + " focused=" + windowFocused
+                + " visible=" + isVisible);
+    }
+
     public static volatile boolean isVisible = false;
     public static volatile int activeDisplayId = -1;
     private static volatile WeakReference<RearPetActivity> rearInstanceRef = new WeakReference<>(null);
@@ -329,6 +337,11 @@ public class RearPetActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getIntent().getBooleanExtra("existing_only", false)) {
+            DiagLog.log("Pet", "原位拉回时任务已消失");
+            finish();
+            return;
+        }
         if (!isFrontFullscreenMode()) {
             manualStaging = currentDisplayId() == Display.DEFAULT_DISPLAY
                     && getIntent().getBooleanExtra("manual_stage", false);
@@ -550,6 +563,7 @@ public class RearPetActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (intent.getBooleanExtra("existing_only", false)) return;
         setIntent(intent);
         ensureWebViewReadyIfOnTargetDisplay();
     }
@@ -670,7 +684,8 @@ public class RearPetActivity extends Activity {
             return;
         }
         if (!isFrontFullscreenMode()) {
-            isVisible = true;
+            lifecycleResumed = true;
+            updateVisibility("resume");
             updateTrackedDisplayId();
         }
         applyImmersive();
@@ -687,6 +702,8 @@ public class RearPetActivity extends Activity {
 
     @Override
     protected void onPause() {
+        lifecycleResumed = false;
+        updateVisibility("pause");
         logLifecycle("onPause");
         if (!isFrontFullscreenMode()) {
             isVisible = false;
@@ -702,6 +719,8 @@ public class RearPetActivity extends Activity {
 
     @Override
     protected void onStop() {
+        lifecycleResumed = windowFocused = false;
+        updateVisibility("stop");
         super.onStop();
         if (isFrontStaging()) stoppedOnFront = true;
     }
@@ -743,6 +762,10 @@ public class RearPetActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        boolean lostFocus = windowFocused && !hasFocus && lifecycleResumed && rearInstanceRef.get() == this;
+        windowFocused = hasFocus;
+        updateVisibility("focus");
+        if (lostFocus && currentDisplayId() == 1) RearGuardService.notifyRearPetLostTop();
         if (hasFocus) {
             if (isFinishing() || rejectWrongDisplay("focus") || isFrontStaging()) return;
             applyImmersive();
