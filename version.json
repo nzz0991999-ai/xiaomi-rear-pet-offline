@@ -1,7 +1,7 @@
 {
-  "version_code": 15,
-  "version_name": "1.0.14",
-  "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-pet-offline/releases/download/v1.0.14/MiRearPet_Offline.apk",
-  "apk_sha256": "4822d84f14d5603ca94e85a4e2e1ce4171342c3d180403f047c39b7a1aee762f",
-  "notes": "启用按需云端故障诊断。遇到问题时，手动确认上传脱敏报告即可生成 6 位反馈短码。默认不会在后台自动上传。"
+  "version_code": 16,
+  "version_name": "1.0.15",
+  "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-pet-offline/releases/download/v1.0.15/MiRearPet_Offline.apk",
+  "apk_sha256": "224a69efb60fa0d7c49fe30b3265b27346e16922b4ce67e050909836e48b0434",
+  "notes": "精简首页、开通向导和反馈入口，新增自动更新开关。修复顶部状态栏重叠，统一使用深色圆角弹窗。可在手机上实时调整桌宠大小、亮度、摄像头避让和待机时钟。"
 }
