@@ -172,24 +172,6 @@ public class RearPetActivity extends Activity {
         }
     }
 
-    public static void pushMoodIfRunning(String mood) {
-        if (mood == null || mood.isEmpty()) return;
-        String safe = mood.replaceAll("[^a-z_]", "");
-        RearPetActivity[] targets = new RearPetActivity[]{ rearInstanceRef.get(), frontInstanceRef.get() };
-        for (RearPetActivity act : targets) {
-            if (act != null && !act.isFinishing() && !act.isDestroyed()) {
-                act.runOnUiThread(() -> {
-                    if (act.webView != null) {
-                        act.webView.evaluateJavascript(
-                                "window.setStandaloneMood && window.setStandaloneMood('" + safe + "');",
-                                null
-                        );
-                    }
-                });
-            }
-        }
-    }
-
     public static void setEcoFaceDownEnabled(boolean enabled) {
         RearPetActivity act = rearInstanceRef.get();
         if (act != null && !act.isFinishing() && !act.isDestroyed()) {
@@ -305,26 +287,40 @@ public class RearPetActivity extends Activity {
         });
     }
 
+    // Pull typed JSON through the existing bridge. No preference data becomes script source.
+    static void applyConfigLive() {
+        for (RearPetActivity act : new RearPetActivity[]{rearInstanceRef.get(), frontInstanceRef.get()}) {
+            if (act == null) continue;
+            act.runOnUiThread(() -> {
+                if (!act.isFinishing() && !act.isDestroyed() && act.webView != null) {
+                    act.webView.evaluateJavascript(
+                            "window.__applyAppConfig && window.__applyAppConfig(JSON.parse(AndroidPetBridge.getConfigJson() || '{}'))",
+                            null);
+                }
+            });
+        }
+    }
+
     private final class PetJsBridge {
         @JavascriptInterface
         public String getConfigJson() {
-            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("web_cfg_json", "");
+            return Appearance.read(getSharedPreferences(PREFS_NAME, MODE_PRIVATE)).toString();
         }
 
         @JavascriptInterface
         public void saveConfigJson(String json) {
-            if (json == null) return;
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("web_cfg_json", json).apply();
+            if (json == null || json.length() > 4096) return;
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("web_cfg_json", Appearance.clean(json).toString()).apply();
         }
 
         @JavascriptInterface
         public String getPetMood() {
-            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("pet_mood", "idle");
+            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("pet_mood", "");
         }
 
         @JavascriptInterface
         public void setPetMood(String mood) {
-            if (mood == null || mood.isEmpty()) return;
+            if ("auto".equals(mood) || !java.util.Arrays.asList(Appearance.MOODS).contains(mood)) return;
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("pet_mood", mood).apply();
         }
 
@@ -521,6 +517,7 @@ public class RearPetActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                if (view == webView) applyConfigLive();
                 int dId = currentDisplayId();
                 int dState = ShizukuBridge.getDisplayState(RearPetActivity.this, dId);
                 int curRot = ShizukuBridge.getDisplayRotation(RearPetActivity.this, dId);

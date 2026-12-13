@@ -1,7 +1,6 @@
 package com.mirearpet.offline;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -45,13 +44,6 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     static final String PREF_AUTO_KEEP_REAR = "auto_keep_rear";
     private static final String PREF_ECO_FACEDOWN = "eco_facedown";
     private static final String PREF_NOTIF_PERM_ASKED = "notif_perm_asked";
-
-    private static final String[] MOOD_KEYS = {"idle", "running", "waiting_user", "completed_unread", "failed"};
-    private static final String[] MOOD_NAMES = {"白", "蓝", "黄", "绿", "红"};
-    private static final String[] MOOD_FULL_NAMES = {"月光白", "星际蓝", "琥珀黄", "翡翠绿", "霓虹红"};
-    private static final String[] MOOD_DESCS = {"待机呼吸", "专注电光", "好奇蹦跳", "开心笑眼", "机甲警报"};
-    private static final String[] MOOD_ACCENTS = {"#DCEEFF", "#1CF0FF", "#FFB424", "#2CF59E", "#FF485C"};
-    private static final String[] MOOD_BG_ON = {"#1E2C3B", "#0C3440", "#35260C", "#0C3224", "#3A131A"};
 
     private static volatile WeakReference<MainActivity> activeActivityRef = new WeakReference<>(null);
 
@@ -120,16 +112,11 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     private Button stopPetBtn;
     private Button repinPetBtn;
 
-    // 5-Color Quick Switcher Card
-    private final Button[] moodButtons = new Button[MOOD_KEYS.length];
-    private TextView currentMoodText;
-
     // Collapsed Advanced Settings & Diagnostics Card
     private TextView advancedToggle;
     private LinearLayout advancedContentBox;
     private Switch autoKeepSwitch;
     private Switch ecoFaceDownSwitch;
-    private TextView versionInfoText;
     private Button manualCheckUpdateBtn;
     private Button reinstallShizukuBtn;
     private TextView diagToggle;
@@ -192,8 +179,8 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         ShizukuBridge.addListener(this);
         DiagLog.addListener(this);
 
-        getWindow().setStatusBarColor(Color.parseColor("#080B12"));
-        getWindow().setNavigationBarColor(Color.parseColor("#080B12"));
+        getWindow().setStatusBarColor(Color.parseColor("#0B0E14"));
+        getWindow().setNavigationBarColor(Color.parseColor("#0B0E14"));
 
         setContentView(buildUi());
 
@@ -400,7 +387,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
 
     private View buildUi() {
         rootScroll = new ScrollView(this);
-        rootScroll.setBackgroundColor(Color.parseColor("#080B12"));
+        rootScroll.setBackgroundColor(Color.parseColor("#0B0E14"));
         rootScroll.setFillViewport(true);
 
         LinearLayout root = new LinearLayout(this);
@@ -410,7 +397,14 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         final int padBottomBase = dp(24);
         root.setPadding(padH, padTopBase, padH, padBottomBase);
 
-        rootScroll.setOnApplyWindowInsetsListener((v, insets) -> {
+        android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
+        frame.setBackgroundColor(0xff0b0e14);
+        frame.setClipToPadding(true);
+        frame.setClipChildren(true);
+        rootScroll.setClipChildren(true);
+        rootScroll.setClipToPadding(true);
+        frame.addView(rootScroll);
+        frame.setOnApplyWindowInsetsListener((v, insets) -> {
             int topInset;
             int bottomInset;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -421,13 +415,13 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                 topInset = insets.getSystemWindowInsetTop();
                 bottomInset = insets.getSystemWindowInsetBottom();
             }
-            root.setPadding(padH, topInset + padTopBase, padH, bottomInset + padBottomBase);
+            v.setPadding(insets.getSystemWindowInsetLeft(), topInset, insets.getSystemWindowInsetRight(), bottomInset);
             return insets;
         });
 
         // 1. Header Row
         LinearLayout headerRow = new LinearLayout(this);
-        headerRow.setOrientation(LinearLayout.VERTICAL);
+        headerRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams hrLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         hrLp.bottomMargin = dp(10);
@@ -438,12 +432,13 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         title.setTextColor(Color.parseColor("#34E8FF"));
         title.setTextSize(22f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        headerRow.addView(title);
-
+        headerRow.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         TextView sub = new TextView(this);
-        sub.setText("无需电脑 · 5 色互动大眼睛 · v" + AppUpdater.getLocalVersionName(this));
-        sub.setTextColor(Color.parseColor("#8FA3B8"));
-        sub.setTextSize(12f);
+        sub.setText("v" + AppUpdater.getLocalVersionName(this));
+        sub.setTextColor(0xffaae8dd);
+        sub.setTextSize(12);
+        sub.setBackground(roundedBg(0xff14252b, 0xff27434a, 10));
+        sub.setPadding(dp(10), dp(5), dp(10), dp(5));
         headerRow.addView(sub);
         root.addView(headerRow);
 
@@ -472,17 +467,11 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         // 4. Top-Priority Main Control Card (Start / Stop / Pull back to rear)
         root.addView(buildMainControlCard());
 
-        // 5. 5-Color Quick Switcher Card (right below Main Control)
-        root.addView(buildColorSwitcherCard());
-
-        // 6. Regular Phone / Tablet Fullscreen Mode Card
-        root.addView(buildFullscreenCard());
-
-        // 7. Default-Collapsed Advanced Settings & More Card
+        root.addView(new Appearance(this, prefs));
         root.addView(buildAdvancedCard());
 
         rootScroll.addView(root);
-        return rootScroll;
+        return frame;
     }
 
     private View buildWizardCard() {
@@ -494,7 +483,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         wizTitleRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView wizHeader = new TextView(this);
-        wizHeader.setText("3 步快速开通背屏");
+        wizHeader.setText("3 步开通向导");
         wizHeader.setTextColor(Color.parseColor("#EAF6FF"));
         wizHeader.setTextSize(16f);
         wizHeader.setTypeface(Typeface.DEFAULT_BOLD);
@@ -608,7 +597,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         // Step 2: Authorize Shizuku & Keep-alive check
         step2Box = makeWizardStepContainer();
         LinearLayout s2Header = makeStepHeaderRow();
-        step2Title = makeStepTitleView("第 2 步 · 授权并开启防掉线");
+        step2Title = makeStepTitleView("第 2 步 · 授权 Shizuku");
         step2Badge = makeStepBadgeView();
         s2Header.addView(step2Title);
         s2Header.addView(step2Badge);
@@ -622,7 +611,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         step2Body.setLayoutParams(s2bLp);
 
         step2Desc = new TextView(this);
-        step2Desc.setText("点击下方按钮并在弹窗中选「始终允许」；授权后可顺手检查防掉线设置。");
+        step2Desc.setText("请在授权弹窗中选「始终允许」。");
         step2Desc.setTextColor(Color.parseColor("#B5C7DA"));
         step2Desc.setTextSize(12f);
         LinearLayout.LayoutParams s2dLp = new LinearLayout.LayoutParams(
@@ -659,7 +648,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         });
         step2PendingSubRow.addView(wizardManualAuthBtn);
 
-        wizardHealthToggleBtn = makeButton("防掉线体检", Color.parseColor("#14232E"),
+        wizardHealthToggleBtn = makeButton("权限体检", Color.parseColor("#14232E"),
                 Color.parseColor("#88E8FF"), Color.parseColor("#29536B"));
         wizardHealthToggleBtn.setTextSize(12f);
         wizardHealthToggleBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
@@ -671,7 +660,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         step2PendingSubRow.addView(wizardHealthToggleBtn);
         step2Body.addView(step2PendingSubRow);
 
-        step2PostGrantHealthBtn = makeButton("一键检查防掉线设置", Color.parseColor("#132824"),
+        step2PostGrantHealthBtn = makeButton("权限体检", Color.parseColor("#132824"),
                 Color.parseColor("#7CFFBE"), Color.parseColor("#277554"));
         step2PostGrantHealthBtn.setTextSize(12.5f);
         step2PostGrantHealthBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -785,7 +774,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     }
 
     private View buildHealthPanel() {
-        healthPanel = makeCard("防掉线体检（点击未绿项直达设置）");
+        healthPanel = makeCard("权限体检（点击未绿项直达设置）");
         healthPanel.setVisibility(View.GONE);
 
         // 1. Shizuku permission
@@ -934,81 +923,16 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         return mainControlCard;
     }
 
-    private View buildColorSwitcherCard() {
-        LinearLayout card = makeCard("桌宠颜色与表情");
-
-        currentMoodText = new TextView(this);
-        currentMoodText.setTextSize(12.5f);
-        LinearLayout.LayoutParams cmLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        cmLp.bottomMargin = dp(10);
-        currentMoodText.setLayoutParams(cmLp);
-        card.addView(currentMoodText);
-
-        LinearLayout moodRow = new LinearLayout(this);
-        moodRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        mrLp.bottomMargin = dp(8);
-        moodRow.setLayoutParams(mrLp);
-
-        for (int i = 0; i < MOOD_KEYS.length; i++) {
-            final int idx = i;
-            Button mb = makeButton("● " + MOOD_NAMES[i], Color.parseColor("#111722"),
-                    Color.parseColor(MOOD_ACCENTS[i]), Color.parseColor("#243044"));
-            mb.setTextSize(13f);
-            mb.setPadding(dp(4), dp(9), dp(4), dp(9));
-            LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            if (i < MOOD_KEYS.length - 1) mLp.rightMargin = dp(6);
-            mb.setLayoutParams(mLp);
-            mb.setOnClickListener(v -> handleMoodSelect(idx));
-            moodButtons[i] = mb;
-            moodRow.addView(mb);
-        }
-        card.addView(moodRow);
-
-        TextView gestureHint = new TextView(this);
-        gestureHint.setText("小贴士：轻触背屏眼睛可眨眼互动，单指长按背屏 2 秒可随时换色与校准双摄避让位置");
-        gestureHint.setTextColor(Color.parseColor("#7D95AD"));
-        gestureHint.setTextSize(11.5f);
-        gestureHint.setLineSpacing(dp(2), 1f);
-        card.addView(gestureHint);
-
-        return card;
-    }
-
-    private View buildFullscreenCard() {
-        LinearLayout card = makeCard("普通手机 / 平板全屏体验");
-        TextView hint = new TextView(this);
-        hint.setText("没有小米背屏也能玩，免开通直接在当前屏幕纯黑全屏运行（长按 2 秒切换 5 色）。");
-        hint.setTextColor(Color.parseColor("#8FA3B8"));
-        hint.setTextSize(12f);
-        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        hLp.bottomMargin = dp(10);
-        hint.setLayoutParams(hLp);
-        card.addView(hint);
-
-        Button fullBtn = makeButton("当前屏幕全屏运行桌宠", Color.parseColor("#0F2D22"),
-                Color.parseColor("#7CFFBE"), Color.parseColor("#38F59A"));
-        fullBtn.setOnClickListener(v -> {
-            Intent intent = new Intent(this, FullscreenPetActivity.class);
-            intent.putExtra("url", RearPetActivity.OFFLINE_URL);
-            intent.putExtra("rear_mode", false);
-            startActivity(intent);
-        });
-        card.addView(fullBtn);
-        return card;
-    }
-
     private View buildAdvancedCard() {
         LinearLayout card = makeCard(null);
 
         advancedToggle = new TextView(this);
-        advancedToggle.setText("▸ 高级设置与更多（常驻开关 · 贴桌省电 · 更新 · 诊断）");
+        advancedToggle.setText("▸ 更多与偏好");
         advancedToggle.setTextColor(Color.parseColor("#8CA5BE"));
         advancedToggle.setTextSize(13f);
         advancedToggle.setTypeface(Typeface.DEFAULT_BOLD);
+        advancedToggle.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        advancedToggle.setMinHeight(dp(44));
         card.addView(advancedToggle);
 
         advancedContentBox = new LinearLayout(this);
@@ -1028,13 +952,13 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         keepTextCol.setOrientation(LinearLayout.VERTICAL);
         keepTextCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView keepTitle = new TextView(this);
-        keepTitle.setText("自动保持背屏常驻");
+        keepTitle.setText("锁屏自动常驻");
         keepTitle.setTextColor(Color.parseColor("#E2EEF9"));
         keepTitle.setTextSize(13.5f);
         keepTitle.setTypeface(Typeface.DEFAULT_BOLD);
         keepTextCol.addView(keepTitle);
         TextView keepSub = new TextView(this);
-        keepSub.setText("锁屏、拍照或被其他画面切走后自动恢复背屏显示（推荐开启）");
+        keepSub.setText("锁屏后自动恢复显示");
         keepSub.setTextColor(Color.parseColor("#7D95AD"));
         keepSub.setTextSize(11.5f);
         keepTextCol.addView(keepSub);
@@ -1053,12 +977,12 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                 } else {
                     prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, false).apply();
                     toggleGuard(false, false);
-                    showToast("已关闭自动保持背屏常驻，当前仅单次显示");
+                    showToast("已关闭锁屏自动常驻，当前仅单次显示");
                     refreshAllUi();
                 }
             } else {
                 prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, checked).apply();
-                showToast(checked ? "已开启自动保持背屏常驻，开启桌宠时自动生效" : "已关闭自动常驻，下次开启桌宠仅单次显示");
+                showToast(checked ? "已开启锁屏自动常驻，开启桌宠时自动生效" : "已关闭自动常驻，下次开启桌宠仅单次显示");
                 refreshAllUi();
             }
         });
@@ -1078,13 +1002,13 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         ecoTextCol.setOrientation(LinearLayout.VERTICAL);
         ecoTextCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView ecoTitle = new TextView(this);
-        ecoTitle.setText("背面贴桌自动黑屏省电");
+        ecoTitle.setText("贴桌休眠省电");
         ecoTitle.setTextColor(Color.parseColor("#E2EEF9"));
         ecoTitle.setTextSize(13.5f);
         ecoTitle.setTypeface(Typeface.DEFAULT_BOLD);
         ecoTextCol.addView(ecoTitle);
         TextView ecoSub = new TextView(this);
-        ecoSub.setText("正面朝上平放桌面 5 秒后背屏纯黑休眠，拿起或翻转立即亮回");
+        ecoSub.setText("平放 5 秒休眠，拿起唤醒");
         ecoSub.setTextColor(Color.parseColor("#7D95AD"));
         ecoSub.setTextSize(11.5f);
         ecoTextCol.addView(ecoSub);
@@ -1102,7 +1026,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                 cfgIntent.putExtra("eco_facedown", checked);
                 startService(cfgIntent);
             }
-            showToast(checked ? "已开启背面贴桌自动黑屏省电" : "已关闭背面贴桌省电，背屏保持常亮");
+            showToast(checked ? "已开启贴桌休眠省电" : "已关闭背面贴桌省电，背屏保持常亮");
         });
         ecoRow.addView(ecoFaceDownSwitch);
         advancedContentBox.addView(ecoRow);
@@ -1110,19 +1034,35 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         advancedContentBox.addView(makeDivider());
 
         // 3. Manual update check & version info + Shizuku reinstall entry
-        versionInfoText = new TextView(this);
-        versionInfoText.setTextColor(Color.parseColor("#9AB0C6"));
-        versionInfoText.setTextSize(12f);
-        LinearLayout.LayoutParams viLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        viLp.bottomMargin = dp(8);
-        versionInfoText.setLayoutParams(viLp);
-        advancedContentBox.addView(versionInfoText);
+        android.widget.Switch auto = new android.widget.Switch(this);
+        auto.setText("自动检查更新");
+        auto.setTextColor(0xffdde7f4);
+        auto.setMinHeight(dp(48));
+        auto.setChecked(prefs.getBoolean("auto_check_update", true));
+        auto.setOnCheckedChangeListener((v, enabled) ->
+                prefs.edit().putBoolean("auto_check_update", enabled).apply());
+        advancedContentBox.addView(auto);
+        TextView updateHint = new TextView(this);
+        updateHint.setText("打开应用时检查新版本");
+        updateHint.setTextColor(0xff92a6bc);
+        updateHint.setTextSize(12);
+        advancedContentBox.addView(updateHint);
+        advancedContentBox.addView(makeDivider());
+
+        Button fullBtn = makeButton("全屏预览体验", Color.parseColor("#0F2D22"),
+                Color.parseColor("#7CFFBE"), Color.parseColor("#38F59A"));
+        fullBtn.setOnClickListener(v -> {
+            Intent intent = new Intent(this, FullscreenPetActivity.class);
+            intent.putExtra("url", RearPetActivity.OFFLINE_URL);
+            intent.putExtra("rear_mode", false);
+            startActivity(intent);
+        });
+        advancedContentBox.addView(fullBtn);
 
         LinearLayout maintRow = new LinearLayout(this);
         maintRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        manualCheckUpdateBtn = makeButton("检查新版本", Color.parseColor("#162336"),
+        manualCheckUpdateBtn = makeButton("检查更新", Color.parseColor("#162336"),
                 Color.parseColor("#92EDFF"), Color.parseColor("#2A4C6E"));
         manualCheckUpdateBtn.setTextSize(12.5f);
         LinearLayout.LayoutParams mcuLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -1136,18 +1076,24 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         reinstallShizukuBtn.setTextSize(12.5f);
         reinstallShizukuBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         reinstallShizukuBtn.setOnClickListener(v -> AppUpdater.startInstall(this, null));
-        maintRow.addView(reinstallShizukuBtn);
+        Button health = makeButton("权限体检", 0xff162336, 0xff92edff, 0xff2a4c6e);
+        health.setOnClickListener(v -> {
+            healthPanelExpanded = true;
+            refreshAllUi();
+            healthPanel.post(() -> healthPanel.requestRectangleOnScreen(
+                    new android.graphics.Rect(0, 0, healthPanel.getWidth(), dp(80)), false));
+        });
+        maintRow.addView(health, new LinearLayout.LayoutParams(0, -2, 1));
         advancedContentBox.addView(maintRow);
 
         advancedContentBox.addView(makeDivider());
 
         // 4. Nested Diagnostics & Logs
         diagToggle = new TextView(this);
-        diagToggle.setText("▸ 诊断信息与日志（遇到问题反馈时点此展开）");
+        diagToggle.setText("高级调试 ▾");
         diagToggle.setTextColor(Color.parseColor("#7E95AD"));
         diagToggle.setTextSize(12f);
         diagToggle.setTypeface(Typeface.DEFAULT_BOLD);
-        advancedContentBox.addView(diagToggle);
 
         diagContentBox = new LinearLayout(this);
         diagContentBox.setOrientation(LinearLayout.VERTICAL);
@@ -1164,7 +1110,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         dbrLp.bottomMargin = dp(8);
         diagBtnRow.setLayoutParams(dbrLp);
 
-        Button copyLogBtn = makeButton("复制诊断日志", Color.parseColor("#0D3B4C"),
+        Button copyLogBtn = makeButton("复制完整日志", Color.parseColor("#0D3B4C"),
                 Color.parseColor("#8CF6FF"), Color.parseColor("#34E8FF"));
         copyLogBtn.setTextSize(12f);
         LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f);
@@ -1173,16 +1119,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         copyLogBtn.setOnClickListener(v -> collectReport(false));
         diagBtnRow.addView(copyLogBtn);
 
-        Button snapBtn = makeButton("采集屏幕状态", Color.parseColor("#182436"),
-                Color.parseColor("#D5E3F0"), Color.parseColor("#2B4866"));
-        snapBtn.setTextSize(12f);
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
-        spLp.rightMargin = dp(6);
-        snapBtn.setLayoutParams(spLp);
-        snapBtn.setOnClickListener(v -> ShizukuBridge.collectDiagnostics(this, (ok, detail) -> showToast(detail)));
-        diagBtnRow.addView(snapBtn);
-
-        Button clearLogBtn = makeButton("清空", Color.parseColor("#1B1F2A"),
+        Button clearLogBtn = makeButton("清空日志", Color.parseColor("#1B1F2A"),
                 Color.parseColor("#8FA3B8"), Color.parseColor("#2B3B52"));
         clearLogBtn.setTextSize(12f);
         clearLogBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.6f));
@@ -1192,10 +1129,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         });
         diagBtnRow.addView(clearLogBtn);
         diagContentBox.addView(diagBtnRow);
-        Button upload = makeButton("上传故障报告", Color.parseColor("#0D3B4C"),
-                Color.parseColor("#8CF6FF"), Color.parseColor("#34E8FF"));
-        upload.setOnClickListener(v -> collectReport(true));
-        diagContentBox.addView(upload);
+        diagContentBox.addView(reinstallShizukuBtn, new LinearLayout.LayoutParams(-1, -2));
 
         diagLogView = new TextView(this);
         diagLogView.setText(diagnosticSummary());
@@ -1205,37 +1139,30 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         diagLogView.setBackground(roundedBg(Color.parseColor("#070A10"), Color.parseColor("#1E2C3E"), 10));
         diagLogView.setPadding(dp(10), dp(8), dp(10), dp(8));
         diagContentBox.addView(diagLogView);
-        advancedContentBox.addView(diagContentBox);
 
         diagToggle.setOnClickListener(v -> {
             boolean show = diagContentBox.getVisibility() != View.VISIBLE;
+            if (show) diagLogView.setText(diagnosticSummary());
             diagContentBox.setVisibility(show ? View.VISIBLE : View.GONE);
-            diagToggle.setText((show ? "▾ " : "▸ ") + "诊断信息与日志（遇到问题反馈时点此展开）");
+            diagToggle.setText(show ? "高级调试 ▴" : "高级调试 ▾");
         });
 
         card.addView(advancedContentBox);
+        Button feedback = makeButton("反馈问题", 0xff10352f, 0xff8ff5d8, 0xff357a69);
+        feedback.setOnClickListener(v -> collectReport(true));
+        card.addView(makeDivider());
+        card.addView(feedback);
+        diagToggle.setGravity(android.view.Gravity.END);
+        diagToggle.setPadding(0, dp(14), 0, dp(6));
+        card.addView(diagToggle);
+        card.addView(diagContentBox);
         advancedToggle.setOnClickListener(v -> {
             boolean show = advancedContentBox.getVisibility() != View.VISIBLE;
             advancedContentBox.setVisibility(show ? View.VISIBLE : View.GONE);
-            advancedToggle.setText((show ? "▾ " : "▸ ") + "高级设置与更多（常驻开关 · 贴桌省电 · 更新 · 诊断）");
+            advancedToggle.setText((show ? "▾ " : "▸ ") + "更多与偏好");
         });
 
         return card;
-    }
-
-    private void handleMoodSelect(int idx) {
-        String key = MOOD_KEYS[idx];
-        prefs.edit().putString("pet_mood", key).apply();
-        boolean liveOnRear = RearPetActivity.hasRearInstance();
-        RearPetActivity.pushMoodIfRunning(key);
-        refreshMoodButtonsUi();
-        if (liveOnRear) {
-            showToast("已切换颜色：" + MOOD_FULL_NAMES[idx] + "（" + MOOD_DESCS[idx] + "）");
-        } else if (isPetRunning()) {
-            showToast("已保存配色：" + MOOD_FULL_NAMES[idx] + "，恢复背屏后自动生效");
-        } else {
-            showToast("已选中" + MOOD_FULL_NAMES[idx] + "，点击上方「开启背屏桌宠」即可生效");
-        }
     }
 
     private void enableAutoKeepWhileRunning() {
@@ -1255,9 +1182,9 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             return false;
         }
         try {
-            new AlertDialog.Builder(this)
+            new DarkDialog(this)
                     .setTitle("开启通知，保持背屏稳定常驻")
-                    .setMessage("允许通知后，桌宠才能在锁屏和后台稳定常驻；被相机或来电临时打断时，也能直接在通知栏点「立即拉回背屏」。")
+                    .setMessage("允许通知后，可从通知栏恢复背屏显示。")
                     .setPositiveButton("去允许", (d, w) -> {
                         prefs.edit().putBoolean(PREF_NOTIF_PERM_ASKED, true).apply();
                         pendingLaunchAfterNotifPerm = launchPetAfter;
@@ -1271,7 +1198,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                             else if (startGuardAfter) enableAutoKeepWhileRunning();
                         }
                     })
-                    .setNegativeButton(launchPetAfter ? "暂不开启，直接投屏" : "跳过通知，仍开启常驻", (d, w) -> {
+                    .setNegativeButton(launchPetAfter ? "直接投屏" : "跳过", (d, w) -> {
                         prefs.edit().putBoolean(PREF_NOTIF_PERM_ASKED, true).apply();
                         if (launchPetAfter) executeProjectToRear(false);
                         else if (startGuardAfter) enableAutoKeepWhileRunning();
@@ -1281,7 +1208,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                         pendingGuardAfterNotifPerm = false;
                         if (startGuardAfter) {
                             prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, false).apply();
-                            showToast("已取消开启自动保持背屏常驻");
+                            showToast("已取消开启锁屏自动常驻");
                         }
                         refreshAllUi();
                     })
@@ -1419,7 +1346,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             try {
                 startForegroundService(svc);
                 guardStartPending = true;
-                if (toastOnResult) showToast("已开启自动保持背屏常驻");
+                if (toastOnResult) showToast("已开启锁屏自动常驻");
                 refreshAllUi();
                 return true;
             } catch (RuntimeException e) {
@@ -1432,7 +1359,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         } else {
             guardStartPending = false;
             stopService(svc);
-            if (toastOnResult) showToast("已关闭自动保持背屏常驻");
+            if (toastOnResult) showToast("已关闭锁屏自动常驻");
             refreshAllUi();
             return true;
         }
@@ -1484,9 +1411,9 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED
                 && !prefs.getBoolean(PREF_NOTIF_PERM_ASKED, false)) {
             try {
-                new AlertDialog.Builder(this)
+                new DarkDialog(this)
                         .setTitle("开启常驻通知权限")
-                        .setMessage("用于保持背屏桌宠在后台常驻不被系统清理，并在背屏暂停时提供通知栏「立即拉回背屏」快捷按钮。")
+                        .setMessage("允许通知后，可从通知栏恢复背屏显示。")
                         .setPositiveButton("允许通知", (d, w) -> {
                             prefs.edit().putBoolean(PREF_NOTIF_PERM_ASKED, true).apply();
                             pendingLaunchAfterNotifPerm = false;
@@ -1598,6 +1525,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     }
 
     private void checkForUpdate(boolean manual) {
+        if (!manual && !prefs.getBoolean("auto_check_update", true)) return;
         if (manual) showToast("正在检查新版本…");
         AppUpdater.checkUpdateAsync(this, manual, info -> {
             if (isDestroyed()) return;
@@ -1612,11 +1540,17 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                 pendingUpdate = null;
                 refreshUpdateBannerUi();
             }
-            if (manual) {
-                showToast(info.hasUpdate ? "发现新版本 v" + info.remoteVersionName + "，点击顶部横幅立即更新"
-                        : "当前 v" + info.localVersionName + " 已是最新版本");
-            }
+            if (manual && info.hasUpdate) showUpdateDialog();
+            else if (manual) showToast("当前已是最新版本");
         });
+    }
+
+    private void showUpdateDialog() {
+        if (pendingUpdate == null || isFinishing() || isDestroyed()) return;
+        new DarkDialog(this).setTitle("发现新版本 v" + pendingUpdate.remoteVersionName)
+                .setMessage("现在下载并安装更新吗？")
+                .setNegativeButton("稍后", null)
+                .setPositiveButton("立即更新", (d, w) -> startPendingUpdate()).show();
     }
 
     private void startPendingUpdate() {
@@ -1654,7 +1588,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     private void collectReport(boolean upload) {
         if (diagBusy) { showToast("正在处理诊断报告"); return; }
         diagBusy = true;
-        showToast("正在采集背屏状态…");
+        showToast("正在整理日志…");
         ShizukuBridge.collectDiagnostics(this, (ok, detail) -> {
             diagBusy = false;
             if (isFinishing() || isDestroyed()) return;
@@ -1662,29 +1596,24 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                 org.json.JSONObject report = DiagLog.buildStructuredJson(this, "");
                 if (!upload) { copyReport(DiagLog.buildLocalReport(report)); return; }
                 String endpoint = DiagUploader.endpoint(prefs);
-                if (endpoint.isEmpty()) { fallback(report, "云端地址尚未配置"); return; }
+                if (endpoint.isEmpty()) { fallback(report); return; }
                 android.widget.EditText note = new android.widget.EditText(this);
                 note.setSingleLine();
                 note.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(180)});
-                note.setHint("选填，例如手动锁屏后背屏退回桌面");
-                new android.app.AlertDialog.Builder(this).setTitle("确认故障报告")
-                        .setMessage(Build.MODEL + " / Android " + Build.VERSION.RELEASE + " / v"
-                                + AppUpdater.getLocalVersionName(this) + "\n"
-                                + report.getJSONArray("events").length() + " 条事件，含守护状态、任务包名与窗口信息。"
-                                + (ok ? "" : "\n系统快照采集不完整。")
-                                + "\n已遮蔽 IP、网址和密钥字段。请勿填写个人信息。报告保存 7 天。"
-                                + "\n上传至 " + new java.net.URL(endpoint).getHost())
+                note.setHint("简单描述遇到的问题（选填）");
+                new DarkDialog(this).setTitle("反馈问题")
+                        .setMessage("将上传匿名运行日志协助排查，7 天后自动删除。\n（不含个人隐私，请勿在下方填写敏感信息）")
                         .setView(note).setNegativeButton("取消", null)
-                        .setPositiveButton("确认上传", (dialog, which) -> sendReport(report, endpoint, note.getText().toString()))
+                        .setPositiveButton("上传获取编号", (dialog, which) -> sendReport(report, endpoint, note.getText().toString()))
                         .show();
-            } catch (Exception e) { showToast("生成预览失败，请检查上传地址或复制诊断日志"); }
+            } catch (Exception e) { showToast("生成预览失败，请检查上传地址或复制完整日志"); }
         });
     }
 
-    private void fallback(org.json.JSONObject report, String reason) {
-        new android.app.AlertDialog.Builder(this).setTitle("未能上传报告").setMessage(reason)
+    private void fallback(org.json.JSONObject report) {
+        new DarkDialog(this).setTitle("反馈问题").setMessage("上传未成功，可直接复制日志发给作者")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("改用复制完整诊断文本", (d, w) -> copyReport(DiagLog.buildLocalReport(report))).show();
+                .setPositiveButton("复制日志", (d, w) -> copyReport(DiagLog.buildLocalReport(report))).show();
     }
 
     private void sendReport(org.json.JSONObject report, String endpoint, String note) {
@@ -1701,17 +1630,16 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                     label.setTextSize(30);
                     label.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
                     label.setText(code);
-                    String share = "背屏诊断码：" + code + "（v" + AppUpdater.getLocalVersionName(this)
-                            + " / " + Build.MODEL + " / A" + Build.VERSION.RELEASE + "）";
-                    new android.app.AlertDialog.Builder(this).setTitle("上传成功，诊断码有效期 7 天").setView(label)
-                            .setPositiveButton("复制短码发群里", (d, w) -> copyReport(share))
+                    label.setTextColor(0xff55e6c5);
+                    new DarkDialog(this).setTitle("上传成功").setView(label)
+                            .setMessage("把编号发给作者即可排查")
+                            .setPositiveButton("复制编号", (d, w) -> copyReport(code))
                             .setNegativeButton("关闭", null).show();
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
                     diagBusy = false;
-                    if (!isFinishing() && !isDestroyed()) fallback(report,
-                            e.getClass() == java.io.IOException.class ? e.getMessage() : "连接失败，请检查网络或稍后重试");
+                    if (!isFinishing() && !isDestroyed()) fallback(report);
                 });
             }
         }, "DiagUpload").start();
@@ -1722,7 +1650,6 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         refreshWizardAndCapsuleUi();
         refreshHealthPanelUi();
         refreshMainControlUi();
-        refreshMoodButtonsUi();
         refreshAdvancedUi();
     }
 
@@ -1772,13 +1699,13 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             if (pendingChecks == 0) {
                 statusCapsuleRow.setBackground(roundedBg(
                         Color.parseColor("#0D241C"), Color.parseColor("#277554"), 999));
-                capsuleStatusText.setText("✓ 背屏已就绪 · 防掉线体检");
+                capsuleStatusText.setText("● 背屏已就绪");
                 capsuleStatusText.setTextColor(Color.parseColor("#7CFFBE"));
                 capsuleActionText.setTextColor(Color.parseColor("#8AD8C0"));
             } else {
                 statusCapsuleRow.setBackground(roundedBg(
                         Color.parseColor("#181A12"), Color.parseColor("#6A5822"), 999));
-                capsuleStatusText.setText("✓ 背屏已就绪  ● 防掉线体检（" + pendingChecks + " 项待优化）");
+                capsuleStatusText.setText("● 背屏已就绪 · 权限待检查");
                 capsuleStatusText.setTextColor(Color.parseColor("#FFE299"));
                 capsuleActionText.setTextColor(Color.parseColor("#FFD166"));
             }
@@ -1799,7 +1726,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             step1Badge.setText("待安装");
             step1Badge.setTextColor(Color.parseColor("#FFD166"));
             step1Body.setVisibility(View.VISIBLE);
-            step1Desc.setText("背屏投送需要借助免 Root 工具 Shizuku，点击下方即可在应用内高速直装（自动校验官方证书）。");
+            step1Desc.setText("请先安装 Shizuku，帮助桌宠显示在背屏上。");
             wizardInstallShizukuBtn.setVisibility(View.VISIBLE);
             wizardInstallShizukuBtn.setEnabled(!installBusy);
             wizardInstallShizukuBtn.setText(installingShizuku && !activeInstallStatus.isEmpty()
@@ -1827,23 +1754,23 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         // Step 2
         if (!installed || !alive) {
             step2Box.setBackground(roundedBg(Color.parseColor("#0D131D"), Color.parseColor("#1D283A"), 12));
-            step2Title.setText("第 2 步 · 授权并开启防掉线");
+            step2Title.setText("第 2 步 · 授权 Shizuku");
             step2Title.setTextColor(Color.parseColor("#7E95AD"));
             step2Badge.setText("待完成");
             step2Badge.setTextColor(Color.parseColor("#5C748C"));
             step2Body.setVisibility(View.GONE);
         } else if (!granted) {
             step2Box.setBackground(roundedBg(Color.parseColor("#0E1D2A"), Color.parseColor("#34E8FF"), 12));
-            step2Title.setText("第 2 步 · 授权并开启防掉线");
+            step2Title.setText("第 2 步 · 授权 Shizuku");
             step2Title.setTextColor(Color.parseColor("#EAF8FF"));
             step2Badge.setText("当前步骤");
             step2Badge.setTextColor(Color.parseColor("#7AF4FF"));
             step2Body.setVisibility(View.VISIBLE);
-            step2Desc.setText("点击下方按钮并在弹窗中选「始终允许」；授权后可顺手检查防掉线设置。");
+            step2Desc.setText("请在授权弹窗中选「始终允许」。");
             wizardAuthShizukuBtn.setVisibility(View.VISIBLE);
             step2PendingSubRow.setVisibility(View.VISIBLE);
             step2PostGrantHealthBtn.setVisibility(View.GONE);
-            wizardHealthToggleBtn.setText(healthPanelExpanded ? "收起体检 ▴" : "防掉线体检 ▾");
+            wizardHealthToggleBtn.setText(healthPanelExpanded ? "收起体检 ▴" : "权限体检 ▾");
         } else {
             step2Box.setBackground(roundedBg(Color.parseColor("#0C2019"), Color.parseColor("#216147"), 12));
             step2Title.setText("✓ 第 2 步 · Shizuku 已授权");
@@ -1851,11 +1778,11 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             step2Badge.setText("已完成");
             step2Badge.setTextColor(Color.parseColor("#38F59A"));
             step2Body.setVisibility(View.VISIBLE);
-            step2Desc.setText("授权已就绪！建议顺手检查省电无限制与通知权限，防止锁屏后背屏掉线。");
+            step2Desc.setText("可在权限体检中检查后台设置。");
             wizardAuthShizukuBtn.setVisibility(View.GONE);
             step2PendingSubRow.setVisibility(View.GONE);
             step2PostGrantHealthBtn.setVisibility(View.VISIBLE);
-            step2PostGrantHealthBtn.setText(healthPanelExpanded ? "收起防掉线体检 ▴" : "一键检查防掉线设置 ▾");
+            step2PostGrantHealthBtn.setText(healthPanelExpanded ? "收起权限体检 ▴" : "权限体检 ▾");
         }
 
         // Step 3
@@ -1914,7 +1841,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
 
     private void refreshMainControlUi() {
         if (mainControlCard == null) return;
-        if (justAuthorizedInWizard && !isPetRunning()) {
+        if (isShowingWizard()) {
             // Avoid rendering two "开启背屏桌宠" buttons while Step 3 inside the Wizard is actively highlighted
             mainControlCard.setVisibility(View.GONE);
             return;
@@ -1949,22 +1876,22 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                 mainControlCard.setBackground(roundedBg(Color.parseColor("#1A1710"), Color.parseColor("#7A5C1B"), 16));
                 petRunStateTitle.setText("● 背屏桌宠已暂停 · 等待 Shizuku 就绪");
                 petRunStateTitle.setTextColor(Color.parseColor("#FFD166"));
-                petRunStateSub.setText("请先在上方启动并授权 Shizuku，完成后点击「一键恢复背屏」");
+                petRunStateSub.setText("请先在上方启动并授权 Shizuku，完成后点击「一键恢复」");
             } else if (pausedOrMissing) {
                 mainControlCard.setBackground(roundedBg(Color.parseColor("#131C28"), Color.parseColor("#34E8FF"), 16));
                 petRunStateTitle.setText("● 背屏桌宠已暂停 · 等待恢复显示");
                 petRunStateTitle.setTextColor(Color.parseColor("#FFE299"));
-                petRunStateSub.setText("背屏画面已被收起或临时打断，点击「一键恢复背屏」即可重新显示");
+                petRunStateSub.setText("点「一键恢复」重新显示。");
             } else {
                 mainControlCard.setBackground(roundedBg(Color.parseColor("#0E1D24"), Color.parseColor("#266B62"), 16));
                 if (RearGuardService.isRunning || guardStartPending) {
                     petRunStateTitle.setText("● 背屏桌宠运行中 · 自动常驻已开启");
                     petRunStateTitle.setTextColor(Color.parseColor("#7CFFBE"));
-                    petRunStateSub.setText("锁屏或切走后会自动恢复背屏显示；若被临时遮挡可点右侧立即拉回");
+                    petRunStateSub.setText("锁屏后会自动恢复显示。");
                 } else {
                     petRunStateTitle.setText("● 背屏桌宠运行中 · 单次显示");
                     petRunStateTitle.setTextColor(Color.parseColor("#7AF4FF"));
-                    petRunStateSub.setText("已投送到背屏（当前未开自动常驻，可在底部高级设置中开启）");
+                    petRunStateSub.setText("本次仅显示到背屏被切走。");
                 }
             }
             startPetBtn.setVisibility(View.GONE);
@@ -1972,14 +1899,12 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             stopPetBtn.setEnabled(!repinning);
             stopPetBtn.setText("停止背屏桌宠");
             repinPetBtn.setEnabled(!repinning && !projecting && !ShizukuBridge.isProjectionInFlight());
+            repinPetBtn.setVisibility(shzBlocked || pausedOrMissing ? View.VISIBLE : View.GONE);
+            stopPetBtn.setAlpha(shzBlocked || pausedOrMissing ? 0.65f : 1f);
             if (shzBlocked || pausedOrMissing) {
-                repinPetBtn.setText(repinning ? "正在恢复…" : "一键恢复背屏");
-                repinPetBtn.setBackground(roundedBg(Color.parseColor("#0D3B4C"), Color.parseColor("#34E8FF"), 12));
-                repinPetBtn.setTextColor(Color.parseColor("#7AF4FF"));
-            } else {
-                repinPetBtn.setText(repinning ? "正在拉回…" : "立即拉回背屏");
-                repinPetBtn.setBackground(roundedBg(Color.parseColor("#112838"), Color.parseColor("#2E6F8E"), 12));
-                repinPetBtn.setTextColor(Color.parseColor("#8CF6FF"));
+                repinPetBtn.setText(repinning ? "正在恢复…" : "一键恢复");
+                repinPetBtn.setBackground(roundedBg(0xff55e6c5, 0xff55e6c5, 12));
+                repinPetBtn.setTextColor(0xff09211d);
             }
         } else {
             mainControlCard.setBackground(roundedBg(Color.parseColor("#111722"),
@@ -1987,11 +1912,11 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             petRunStateTitle.setText(projecting ? "● 正在开启背屏桌宠…" : "○ 背屏桌宠未运行");
             petRunStateTitle.setTextColor(Color.parseColor(projecting ? "#7AF4FF" : "#DCEBFA"));
             if (!ready) {
-                petRunStateSub.setText("请先完成上方「3 步快速开通」，即可一键投送到小米妙享背屏");
+                petRunStateSub.setText("请先完成上方「3 步开通向导」，即可一键投送到小米妙享背屏");
             } else if (isAutoKeepEnabled()) {
-                petRunStateSub.setText("点击下方主按钮一键投送到背屏，并自动保持锁屏与后台常驻");
+                petRunStateSub.setText("开启后，锁屏时也会保持显示。");
             } else {
-                petRunStateSub.setText("点击下方主按钮单次投送到背屏（已在高级设置关闭自动常驻）");
+                petRunStateSub.setText("本次仅显示到背屏被切走。");
             }
             runningActionsRow.setVisibility(View.GONE);
             startPetBtn.setVisibility(View.VISIBLE);
@@ -2007,32 +1932,6 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         }
     }
 
-    private void refreshMoodButtonsUi() {
-        String activeMood = prefs.getString("pet_mood", "idle");
-        int activeIdx = 0;
-        for (int i = 0; i < MOOD_KEYS.length; i++) {
-            if (MOOD_KEYS[i].equals(activeMood)) activeIdx = i;
-            Button b = moodButtons[i];
-            if (b == null) continue;
-            boolean active = MOOD_KEYS[i].equals(activeMood);
-            int bg = Color.parseColor(active ? MOOD_BG_ON[i] : "#111722");
-            int bd = Color.parseColor(active ? MOOD_ACCENTS[i] : "#243044");
-            int fg = Color.parseColor(active ? "#FFFFFF" : MOOD_ACCENTS[i]);
-            b.setBackground(roundedBg(bg, bd, 10));
-            b.setTextColor(fg);
-        }
-        if (currentMoodText != null) {
-            if (RearPetActivity.hasRearInstance()) {
-                currentMoodText.setText("当前显示：" + MOOD_FULL_NAMES[activeIdx] + "（" + MOOD_DESCS[activeIdx] + "） · 点击实时切换");
-            } else if (isPetRunning()) {
-                currentMoodText.setText("已保存配色：" + MOOD_FULL_NAMES[activeIdx] + "（" + MOOD_DESCS[activeIdx] + "） · 恢复背屏后自动生效");
-            } else {
-                currentMoodText.setText("已选颜色：" + MOOD_FULL_NAMES[activeIdx] + "（" + MOOD_DESCS[activeIdx] + "） · 开启背屏桌宠后生效");
-            }
-            currentMoodText.setTextColor(Color.parseColor(MOOD_ACCENTS[activeIdx]));
-        }
-    }
-
     private void refreshAdvancedUi() {
         syncingSwitches = true;
         if (autoKeepSwitch != null) {
@@ -2045,11 +1944,6 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         }
         syncingSwitches = false;
 
-        if (versionInfoText != null) {
-            String ver = AppUpdater.getLocalVersionName(this);
-            String upd = pendingUpdate != null ? (" · 发现新版本 v" + pendingUpdate.remoteVersionName) : "";
-            versionInfoText.setText("当前版本：v" + ver + upd);
-        }
         if (reinstallShizukuBtn != null) {
             boolean installed = ShizukuBridge.isShizukuInstalled(this);
             reinstallShizukuBtn.setEnabled(!installBusy);

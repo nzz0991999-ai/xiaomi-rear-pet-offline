@@ -878,7 +878,7 @@ public final class AppUpdater {
             }
             if (!busy && age >= CONFIRM_TIMEOUT_MS && foreground != null && !job.offeredRecovery) {
                 job.offeredRecovery = true;
-                new android.app.AlertDialog.Builder(foreground)
+                new DarkDialog(foreground)
                         .setTitle("安装尚未完成")
                         .setMessage("若正在确认安装或安全扫描，请继续等待。若系统安装页已关闭，可取消本次安装后重试。")
                         .setNegativeButton("继续等待", null)
