@@ -405,17 +405,13 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         rootScroll.setClipToPadding(true);
         frame.addView(rootScroll);
         frame.setOnApplyWindowInsetsListener((v, insets) -> {
-            int topInset;
-            int bottomInset;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                topInset = bars.top;
-                bottomInset = bars.bottom;
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
             } else {
-                topInset = insets.getSystemWindowInsetTop();
-                bottomInset = insets.getSystemWindowInsetBottom();
+                v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
             }
-            v.setPadding(insets.getSystemWindowInsetLeft(), topInset, insets.getSystemWindowInsetRight(), bottomInset);
             return insets;
         });
 
