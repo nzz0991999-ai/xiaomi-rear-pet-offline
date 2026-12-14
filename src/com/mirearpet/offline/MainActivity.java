@@ -242,8 +242,23 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         }
     }
 
+    private Appearance appearance;
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (!isFinishing() && !isDestroyed() && appearance != null) appearance.startPreview();
+    }
+
+    @Override
+    protected void onStop() {
+        if (appearance != null) appearance.stopPreview();
+        super.onStop();
+    }
+
     @Override
     protected void onDestroy() {
+        if (appearance != null) appearance.stopPreview();
         if (activeActivityRef.get() == this) {
             activeActivityRef = new WeakReference<>(null);
         }
@@ -463,7 +478,8 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         // 4. Top-Priority Main Control Card (Start / Stop / Pull back to rear)
         root.addView(buildMainControlCard());
 
-        root.addView(new Appearance(this, prefs));
+        appearance = new Appearance(this, prefs);
+        root.addView(appearance);
         root.addView(buildAdvancedCard());
 
         rootScroll.addView(root);
